@@ -5,6 +5,7 @@ class DeviceInfo {
   final String dataDir;
   final String recvDir;
   final String publicDirLabel;
+  final bool hasCustomSaveDir;
   final int tzOffsetSecs;
   final String versionName;
   final bool autoCheckUpdate;
@@ -14,6 +15,7 @@ class DeviceInfo {
     required this.dataDir,
     required this.recvDir,
     required this.publicDirLabel,
+    required this.hasCustomSaveDir,
     required this.tzOffsetSecs,
     required this.versionName,
     required this.autoCheckUpdate,
@@ -92,10 +94,22 @@ class NativeBridge {
       dataDir: (map?['dataDir'] ?? '').toString(),
       recvDir: (map?['recvDir'] ?? '').toString(),
       publicDirLabel: (map?['publicDirLabel'] ?? 'Download/hAshare').toString(),
+      hasCustomSaveDir: map?['hasCustomSaveDir'] == true,
       tzOffsetSecs: (map?['tzOffsetSecs'] as num?)?.toInt() ?? 28800,
       versionName: (map?['versionName'] ?? '0.1.0').toString(),
       autoCheckUpdate: map?['autoCheckUpdate'] != false,
     );
+  }
+
+  static Future<String?> pickSaveDirectory() async {
+    final map = await _channel.invokeMapMethod<String, dynamic>('pickSaveDirectory');
+    if (map == null) return null;
+    return map['label']?.toString();
+  }
+
+  static Future<String> resetSaveDirectory() async {
+    final res = await _channel.invokeMethod<String>('resetSaveDirectory');
+    return res ?? 'Download/hAshare';
   }
 
   static Future<void> saveDeviceName(String name) async {

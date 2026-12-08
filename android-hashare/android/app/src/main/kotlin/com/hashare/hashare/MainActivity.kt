@@ -16,6 +16,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
@@ -44,12 +45,16 @@ class MainActivity : FlutterActivity() {
         private const val PREFS_NAME = "hashare_prefs"
         private const val KEY_AUTO_CHECK_UPDATE = "auto_check_update"
         private const val KEY_CUSTOM_DEVICE_NAME = "custom_device_name"
+        private const val KEY_CUSTOM_SAVE_TREE_URI = "custom_save_tree_uri"
+        private const val KEY_CUSTOM_SAVE_LABEL = "custom_save_label"
         private const val REQ_PICK_FILES = 9101
         private const val REQ_NOTIF_PERM = 9102
+        private const val REQ_PICK_SAVE_DIR = 9103
     }
 
     private var methodChannel: MethodChannel? = null
     private var pendingPickResult: MethodChannel.Result? = null
+    private var pendingDirResult: MethodChannel.Result? = null
     private val pendingSharedPaths = mutableListOf<String>()
     private var activeDownloadId: Long = -1L
     private var activeDownloadFile: File? = null
@@ -133,6 +138,8 @@ class MainActivity : FlutterActivity() {
                     val savedName = prefs.getString(KEY_CUSTOM_DEVICE_NAME, null)
                     val deviceName = if (!savedName.isNullOrBlank()) savedName else resolveDeviceName()
                     val autoCheckUpdate = prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, true)
+                    val customSaveLabel = prefs.getString(KEY_CUSTOM_SAVE_LABEL, null)
+                    val hasCustomSaveDir = !prefs.getString(KEY_CUSTOM_SAVE_TREE_URI, null).isNullOrBlank()
                     val tzOffsetSecs = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000L
                     val pkgInfo = runCatching {
                         packageManager.getPackageInfo(packageName, 0)
@@ -142,12 +149,38 @@ class MainActivity : FlutterActivity() {
                             "deviceName" to deviceName,
                             "dataDir" to dataDir.absolutePath,
                             "recvDir" to recvDir.absolutePath,
-                            "publicDirLabel" to "Download/hAshare",
+                            "publicDirLabel" to (if (hasCustomSaveDir && !customSaveLabel.isNullOrBlank()) customSaveLabel else "Download/hAshare"),
+                            "hasCustomSaveDir" to hasCustomSaveDir,
                             "tzOffsetSecs" to tzOffsetSecs,
                             "versionName" to (pkgInfo?.versionName ?: "0.1.0"),
                             "autoCheckUpdate" to autoCheckUpdate
                         )
                     )
+                }
+
+                "pickSaveDirectory" -> {
+                    if (pendingDirResult != null) {
+                        result.error("BUSY", "目录选择器已打开", null)
+                        return@setMethodCallHandler
+                    }
+                    pendingDirResult = result
+                    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                        addFlags(
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                        )
+                    }
+                    startActivityForResult(intent, REQ_PICK_SAVE_DIR)
+                }
+
+                "resetSaveDirectory" -> {
+                    getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                        .remove(KEY_CUSTOM_SAVE_TREE_URI)
+                        .remove(KEY_CUSTOM_SAVE_LABEL)
+                        .apply()
+                    result.success("Download/hAshare")
                 }
 
                 "saveDeviceName" -> {
@@ -564,10 +597,46 @@ class MainActivity : FlutterActivity() {
             }.start()
             return
         }
+        if (requestCode == REQ_PICK_SAVE_DIR) {
+            val res = pendingDirResult
+            pendingDirResult = null
+            if (res == null) return
+            val treeUri = if (resultCode == Activity.RESULT_OK) data?.data else null
+            if (treeUri == null) {
+                res.success(null)
+                return
+            }
+            try {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                contentResolver.takePersistableUriPermission(treeUri, flags)
+            } catch (_: Throwable) {
+            }
+            val label = formatTreeUriLabel(treeUri)
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_CUSTOM_SAVE_TREE_URI, treeUri.toString())
+                .putString(KEY_CUSTOM_SAVE_LABEL, label)
+                .apply()
+            res.success(mapOf("uri" to treeUri.toString(), "label" to label))
+            return
+        }
         super.onActivityResult(requestCode, resultCode, data)
     }
 
+    private fun formatTreeUriLabel(treeUri: Uri): String {
+        val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+            ?: return treeUri.lastPathSegment ?: "自定义目录"
+        if (docId.startsWith("primary:")) {
+            val rel = docId.removePrefix("primary:").trim('/')
+            return if (rel.isEmpty()) "内部存储" else "内部存储/$rel"
+        }
+        return docId.replace(':', '/')
+    }
+
     private fun exportFilesToDownloads(paths: List<String>): List<String> {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val customTreeStr = prefs.getString(KEY_CUSTOM_SAVE_TREE_URI, null)
+        val customLabel = prefs.getString(KEY_CUSTOM_SAVE_LABEL, null) ?: "自定义目录"
         val exported = mutableListOf<String>()
         for (p in paths) {
             val src = File(p)
@@ -575,6 +644,19 @@ class MainActivity : FlutterActivity() {
             try {
                 val ext = src.extension.lowercase()
                 val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+                if (!customTreeStr.isNullOrBlank()) {
+                    val treeUri = Uri.parse(customTreeStr)
+                    val parentDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                    val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+                    val created = DocumentsContract.createDocument(contentResolver, parentUri, mime, src.name)
+                    if (created != null) {
+                        contentResolver.openOutputStream(created)?.use { out ->
+                            FileInputStream(src).use { inp -> inp.copyTo(out, 65536) }
+                        }
+                        exported.add("$customLabel/${src.name}")
+                        continue
+                    }
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val values = ContentValues().apply {
                         put(MediaStore.Downloads.DISPLAY_NAME, src.name)

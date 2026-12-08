@@ -209,6 +209,7 @@ class LiquidFloatingBottomBar extends StatelessWidget {
                     ],
                   ),
                   child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       for (var i = 0; i < items.length; i++)
                         Expanded(
@@ -260,6 +261,8 @@ class _FloatingPillTab extends StatelessWidget {
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 240),
         curve: Curves.easeOutCubic,
+        height: double.infinity,
+        alignment: Alignment.center,
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(26),
           gradient: selected
@@ -327,66 +330,69 @@ class LiquidFloatingSideRail extends StatelessWidget {
 
     return SafeArea(
       right: false,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 12, 6, 12),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(28),
-          child: BackdropFilter(
-            filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
-            child: Container(
-              width: 84,
-              padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 8),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(28),
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: isDark
-                      ? [
-                          const Color(0xFF1D2940).withValues(alpha: 0.76),
-                          const Color(0xFF101829).withValues(alpha: 0.66),
-                        ]
-                      : [
-                          Colors.white.withValues(alpha: 0.80),
-                          const Color(0xFFEAF3FF).withValues(alpha: 0.64),
-                        ],
-                ),
-                border: Border.all(
-                  width: 1.2,
-                  color: Colors.white.withValues(alpha: isDark ? 0.18 : 0.88),
-                ),
-                boxShadow: [
-                  BoxShadow(
-                    color: (isDark ? Colors.black : const Color(0xFF0A58FF))
-                        .withValues(alpha: isDark ? 0.35 : 0.10),
-                    blurRadius: 20,
-                    offset: const Offset(0, 8),
+      child: Center(
+        widthFactor: 1,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 12, 6, 12),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(28),
+            child: BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+              child: Container(
+                width: 78,
+                padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 8),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(28),
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: isDark
+                        ? [
+                            const Color(0xFF1D2940).withValues(alpha: 0.76),
+                            const Color(0xFF101829).withValues(alpha: 0.66),
+                          ]
+                        : [
+                            Colors.white.withValues(alpha: 0.80),
+                            const Color(0xFFEAF3FF).withValues(alpha: 0.64),
+                          ],
                   ),
-                ],
-              ),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(14),
-                    child: Image.asset(
-                      isDark ? 'assets/icon_dark.png' : 'assets/icon_light.png',
-                      width: 42,
-                      height: 42,
-                    ),
+                  border: Border.all(
+                    width: 1.2,
+                    color: Colors.white.withValues(alpha: isDark ? 0.18 : 0.88),
                   ),
-                  const SizedBox(height: 20),
-                  for (var i = 0; i < items.length; i++) ...[
-                    _SideRailTab(
-                      item: items[i],
-                      selected: i == currentIndex,
-                      isDark: isDark,
-                      colorScheme: cs,
-                      onTap: () => onTap(i),
+                  boxShadow: [
+                    BoxShadow(
+                      color: (isDark ? Colors.black : const Color(0xFF0A58FF))
+                          .withValues(alpha: isDark ? 0.35 : 0.10),
+                      blurRadius: 20,
+                      offset: const Offset(0, 8),
                     ),
-                    if (i + 1 < items.length) const SizedBox(height: 10),
                   ],
-                ],
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(14),
+                      child: Image.asset(
+                        isDark ? 'assets/icon_dark.png' : 'assets/icon_light.png',
+                        width: 40,
+                        height: 40,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    for (var i = 0; i < items.length; i++) ...[
+                      _SideRailTab(
+                        item: items[i],
+                        selected: i == currentIndex,
+                        isDark: isDark,
+                        colorScheme: cs,
+                        onTap: () => onTap(i),
+                      ),
+                      if (i + 1 < items.length) const SizedBox(height: 8),
+                    ],
+                  ],
+                ),
               ),
             ),
           ),

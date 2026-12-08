@@ -5,13 +5,15 @@ import 'liquid_glass.dart';
 
 class SettingsPage extends StatelessWidget {
   final AppController controller;
-  final bool isExpanded;
+  final bool useTwoColumn;
+  final bool hasBottomBar;
   final double hingeGap;
 
   const SettingsPage({
     super.key,
     required this.controller,
-    required this.isExpanded,
+    required this.useTwoColumn,
+    required this.hasBottomBar,
     this.hingeGap = 16,
   });
 
@@ -49,15 +51,17 @@ class SettingsPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (isExpanded) {
+    final bottomPad = hasBottomBar ? 112.0 : 24.0;
+
+    if (useTwoColumn) {
       return Padding(
-        padding: const EdgeInsets.fromLTRB(8, 8, 16, 16),
+        padding: EdgeInsets.fromLTRB(hasBottomBar ? 16 : 8, 8, 16, 0),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Expanded(
               child: ListView(
-                padding: const EdgeInsets.only(bottom: 24),
+                padding: EdgeInsets.only(bottom: bottomPad),
                 children: [
                   _buildGeneralSection(context),
                   const SizedBox(height: 14),
@@ -68,7 +72,7 @@ class SettingsPage extends StatelessWidget {
             SizedBox(width: hingeGap),
             Expanded(
               child: ListView(
-                padding: const EdgeInsets.only(bottom: 24),
+                padding: EdgeInsets.only(bottom: bottomPad),
                 children: [
                   _buildAboutSection(context),
                 ],
@@ -79,15 +83,20 @@ class SettingsPage extends StatelessWidget {
       );
     }
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 112),
-      children: [
-        _buildGeneralSection(context),
-        const SizedBox(height: 14),
-        _buildAdvancedSection(context),
-        const SizedBox(height: 14),
-        _buildAboutSection(context),
-      ],
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 680),
+        child: ListView(
+          padding: EdgeInsets.fromLTRB(16, 8, 16, bottomPad),
+          children: [
+            _buildGeneralSection(context),
+            const SizedBox(height: 14),
+            _buildAdvancedSection(context),
+            const SizedBox(height: 14),
+            _buildAboutSection(context),
+          ],
+        ),
+      ),
     );
   }
 
@@ -114,9 +123,25 @@ class SettingsPage extends StatelessWidget {
         ),
         const Divider(height: 1),
         ListTile(
-          leading: const Icon(Icons.download_done_rounded),
+          leading: const Icon(Icons.folder_outlined),
           title: const Text('文件保存位置'),
-          subtitle: Text('${controller.publicDirLabel}（自动同步系统下载目录）'),
+          subtitle: Text(
+            controller.hasCustomSaveDir
+                ? '${controller.publicDirLabel}（点击更换）'
+                : '${controller.publicDirLabel}（默认 · 点击自定义目录）',
+          ),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (controller.hasCustomSaveDir)
+                TextButton(
+                  onPressed: controller.resetSaveDirectory,
+                  child: const Text('恢复默认'),
+                ),
+              const Icon(Icons.chevron_right_rounded),
+            ],
+          ),
+          onTap: controller.pickSaveDirectory,
         ),
       ],
     );

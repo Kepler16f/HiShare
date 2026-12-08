@@ -1,7 +1,7 @@
 name: hashare
 description: "hAshare — 华为分享 / 鸿蒙星河互联与 HiShare 局域网快传 Android 版"
 publish_to: 'none'
-version: 0.1.0+2
+version: 0.1.0+4
 
 environment:
   sdk: ^3.13.7

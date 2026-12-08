@@ -35,6 +35,7 @@ class AppController extends ChangeNotifier {
   List<RecentSavedFile> recentSaved = [];
 
   String publicDirLabel = 'Download/hAshare';
+  bool hasCustomSaveDir = false;
   String appVersion = '0.1.0';
   bool autoCheckUpdate = true;
   bool checkingUpdate = false;
@@ -72,6 +73,7 @@ class AppController extends ChangeNotifier {
 
       final info = await NativeBridge.getDeviceInfo();
       publicDirLabel = info.publicDirLabel;
+      hasCustomSaveDir = info.hasCustomSaveDir;
       appVersion = info.versionName;
       autoCheckUpdate = info.autoCheckUpdate;
 
@@ -165,6 +167,28 @@ class AppController extends ChangeNotifier {
     if (snapshot.running) {
       await NativeBridge.startForegroundService(trimmed, snapshot.port);
     }
+  }
+
+  Future<void> pickSaveDirectory() async {
+    try {
+      final label = await NativeBridge.pickSaveDirectory();
+      if (label != null && label.isNotEmpty) {
+        publicDirLabel = label;
+        hasCustomSaveDir = true;
+        notifyListeners();
+        onBannerMessage?.call('保存位置已更改为：$label', false);
+      }
+    } catch (e) {
+      onBannerMessage?.call('选择目录失败：$e', true);
+    }
+  }
+
+  Future<void> resetSaveDirectory() async {
+    final label = await NativeBridge.resetSaveDirectory();
+    publicDirLabel = label;
+    hasCustomSaveDir = false;
+    notifyListeners();
+    onBannerMessage?.call('已恢复默认保存位置：$label', false);
   }
 
   void setAutoAccept(bool enabled) {

@@ -352,17 +352,29 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
     final features = MediaQuery.displayFeaturesOf(context);
+    bool hasVerticalHinge = false;
     double hingeGap = 16;
     for (final f in features) {
       if ((f.type == DisplayFeatureType.hinge ||
               f.type == DisplayFeatureType.fold) &&
           f.bounds.height > f.bounds.width) {
-        hingeGap = f.bounds.width.clamp(16.0, 48.0);
+        hasVerticalHinge = true;
+        hingeGap = f.bounds.width.clamp(18.0, 48.0);
         break;
       }
     }
-    // Width >= 600dp covers BOTH unfolded foldables (square inner screens) AND landscape phones/tablets
-    final isExpanded = size.width >= 600;
+
+    final isLandscape = size.width > size.height;
+    // Use floating side rail ONLY on wide landscape or large tablets (>= 840dp).
+    // Portrait 8-9" tablets (e.g. Legion Y700 ~600-720dp) and square foldables keep
+    // the floating bottom bar so full horizontal width stays spacious and unsquished.
+    final useSideRail = size.width >= 840 || (isLandscape && size.width >= 680);
+    final contentWidth = size.width - (useSideRail ? 96.0 : 0.0);
+    // Split into 2 columns ONLY when each column gets comfortable room (>= 330dp),
+    // or on an unfolded foldable with a physical vertical hinge (>= 620dp content width).
+    final useTwoColumn =
+        contentWidth >= 680 || (hasVerticalHinge && contentWidth >= 620);
+
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final titles = ['hAshare', '传输记录', '设置'];
 
@@ -380,17 +392,20 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                 children: [
                   TransferPage(
                     controller: _controller,
-                    isExpanded: isExpanded,
+                    useTwoColumn: useTwoColumn,
+                    hasBottomBar: !useSideRail,
                     hingeGap: hingeGap,
                   ),
                   HistoryPage(
                     controller: _controller,
-                    isExpanded: isExpanded,
+                    useTwoColumn: useTwoColumn,
+                    hasBottomBar: !useSideRail,
                     hingeGap: hingeGap,
                   ),
                   SettingsPage(
                     controller: _controller,
-                    isExpanded: isExpanded,
+                    useTwoColumn: useTwoColumn,
+                    hasBottomBar: !useSideRail,
                     hingeGap: hingeGap,
                   ),
                 ],
@@ -407,7 +422,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           title: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (!isExpanded) ...[
+              if (!useSideRail) ...[
                 ClipRRect(
                   borderRadius: BorderRadius.circular(10),
                   child: Image.asset(
@@ -434,7 +449,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               ),
           ],
         ),
-        body: isExpanded
+        body: useSideRail
             ? Row(
                 children: [
                   LiquidFloatingSideRail(
@@ -449,7 +464,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                 ],
               )
             : content,
-        bottomNavigationBar: isExpanded
+        bottomNavigationBar: useSideRail
             ? null
             : LiquidFloatingBottomBar(
                 currentIndex: _tabIndex,

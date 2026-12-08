@@ -6,13 +6,15 @@ import 'liquid_glass.dart';
 
 class TransferPage extends StatefulWidget {
   final AppController controller;
-  final bool isExpanded;
+  final bool useTwoColumn;
+  final bool hasBottomBar;
   final double hingeGap;
 
   const TransferPage({
     super.key,
     required this.controller,
-    required this.isExpanded,
+    required this.useTwoColumn,
+    required this.hasBottomBar,
     this.hingeGap = 16,
   });
 
@@ -228,16 +230,23 @@ class _TransferPageState extends State<TransferPage>
     final onlinePeers = snap.peers.where((p) => p.online).toList();
     final offlinePeers = snap.peers.where((p) => !p.online).toList();
 
-    if (widget.isExpanded) {
+    final bottomPad = widget.hasBottomBar ? 112.0 : 24.0;
+
+    if (widget.useTwoColumn) {
       return Padding(
-        padding: const EdgeInsets.fromLTRB(8, 8, 16, 16),
+        padding: EdgeInsets.fromLTRB(
+          widget.hasBottomBar ? 16 : 8,
+          8,
+          16,
+          0,
+        ),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Expanded(
               flex: 5,
               child: ListView(
-                padding: const EdgeInsets.only(bottom: 20),
+                padding: EdgeInsets.only(bottom: bottomPad),
                 children: [
                   _buildHeroCard(context, snap),
                   const SizedBox(height: 14),
@@ -266,7 +275,7 @@ class _TransferPageState extends State<TransferPage>
                   await Future.delayed(const Duration(milliseconds: 450));
                 },
                 child: ListView(
-                  padding: const EdgeInsets.only(bottom: 24),
+                  padding: EdgeInsets.only(bottom: bottomPad),
                   children: _buildDeviceListWidgets(
                     context,
                     snap,
@@ -281,31 +290,37 @@ class _TransferPageState extends State<TransferPage>
       );
     }
 
-    return RefreshIndicator(
-      onRefresh: () async {
-        widget.controller.triggerRefresh();
-        await Future.delayed(const Duration(milliseconds: 450));
-      },
-      child: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 112),
-        children: [
-          _buildHeroCard(context, snap),
-          const SizedBox(height: 14),
-          if (widget.controller.pendingSharedFiles.isNotEmpty) ...[
-            _buildPendingShareBanner(context),
-            const SizedBox(height: 14),
-          ],
-          if (snap.activeTransfers.isNotEmpty) ...[
-            _buildSectionHeader(context, '正在传输', Icons.swap_vert_rounded),
-            const SizedBox(height: 8),
-            for (final t in snap.activeTransfers) ...[
-              _buildTransferCard(context, t),
-              const SizedBox(height: 10),
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 680),
+        child: RefreshIndicator(
+          onRefresh: () async {
+            widget.controller.triggerRefresh();
+            await Future.delayed(const Duration(milliseconds: 450));
+          },
+          child: ListView(
+            padding: EdgeInsets.fromLTRB(16, 8, 16, bottomPad),
+            children: [
+              _buildHeroCard(context, snap),
+              const SizedBox(height: 14),
+              if (widget.controller.pendingSharedFiles.isNotEmpty) ...[
+                _buildPendingShareBanner(context),
+                const SizedBox(height: 14),
+              ],
+              if (snap.activeTransfers.isNotEmpty) ...[
+                _buildSectionHeader(context, '正在传输', Icons.swap_vert_rounded),
+                const SizedBox(height: 8),
+                for (final t in snap.activeTransfers) ...[
+                  _buildTransferCard(context, t),
+                  const SizedBox(height: 10),
+                ],
+                const SizedBox(height: 6),
+              ],
+              ..._buildDeviceListWidgets(
+                  context, snap, onlinePeers, offlinePeers),
             ],
-            const SizedBox(height: 6),
-          ],
-          ..._buildDeviceListWidgets(context, snap, onlinePeers, offlinePeers),
-        ],
+          ),
+        ),
       ),
     );
   }
@@ -398,40 +413,47 @@ class _TransferPageState extends State<TransferPage>
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.18),
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(
-                    color: Colors.white.withValues(alpha: 0.25),
+              Flexible(
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.18),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: Colors.white.withValues(alpha: 0.25),
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        running
+                            ? Icons.wifi_tethering_rounded
+                            : Icons.wifi_off_rounded,
+                        color: Colors.white,
+                        size: 15,
+                      ),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          running ? '监听中 · 端口 ${snap.port}' : '服务已暂停',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      running
-                          ? Icons.wifi_tethering_rounded
-                          : Icons.wifi_off_rounded,
-                      color: Colors.white,
-                      size: 15,
-                    ),
-                    const SizedBox(width: 6),
-                    Text(
-                      running ? '监听中 · 端口 ${snap.port}' : '服务已暂停',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ],
-                ),
               ),
-              const Spacer(),
+              const SizedBox(width: 8),
               Switch(
                 value: running,
                 activeThumbColor: Colors.white,
@@ -758,23 +780,24 @@ class _TransferPageState extends State<TransferPage>
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(
+                    Text(
+                      peer.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 15.5,
+                        color: peer.online
+                            ? cs.onSurface
+                            : cs.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: 5),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
-                        Flexible(
-                          child: Text(
-                            peer.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontWeight: FontWeight.w700,
-                              fontSize: 15,
-                              color: peer.online
-                                  ? cs.onSurface
-                                  : cs.onSurfaceVariant,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
                         Container(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 7,
@@ -798,16 +821,15 @@ class _TransferPageState extends State<TransferPage>
                             ),
                           ),
                         ),
+                        Text(
+                          peer.host,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: cs.onSurfaceVariant,
+                            fontFamily: 'monospace',
+                          ),
+                        ),
                       ],
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      peer.host,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: cs.onSurfaceVariant,
-                        fontFamily: 'monospace',
-                      ),
                     ),
                   ],
                 ),

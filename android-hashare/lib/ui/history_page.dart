@@ -6,13 +6,15 @@ import 'liquid_glass.dart';
 
 class HistoryPage extends StatelessWidget {
   final AppController controller;
-  final bool isExpanded;
+  final bool useTwoColumn;
+  final bool hasBottomBar;
   final double hingeGap;
 
   const HistoryPage({
     super.key,
     required this.controller,
-    required this.isExpanded,
+    required this.useTwoColumn,
+    required this.hasBottomBar,
     this.hingeGap = 16,
   });
 
@@ -57,16 +59,18 @@ class HistoryPage extends StatelessWidget {
     final recent = controller.recentSaved;
     final items = controller.history;
 
-    if (isExpanded && recent.isNotEmpty) {
+    final bottomPad = hasBottomBar ? 112.0 : 24.0;
+
+    if (useTwoColumn && recent.isNotEmpty) {
       return Padding(
-        padding: const EdgeInsets.fromLTRB(8, 8, 16, 16),
+        padding: EdgeInsets.fromLTRB(hasBottomBar ? 16 : 8, 8, 16, 0),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Expanded(
               flex: 4,
               child: ListView(
-                padding: const EdgeInsets.only(bottom: 20),
+                padding: EdgeInsets.only(bottom: bottomPad),
                 children: _buildRecentSection(context, recent),
               ),
             ),
@@ -76,7 +80,7 @@ class HistoryPage extends StatelessWidget {
               child: RefreshIndicator(
                 onRefresh: () async => controller.refreshHistory(),
                 child: ListView(
-                  padding: const EdgeInsets.only(bottom: 24),
+                  padding: EdgeInsets.only(bottom: bottomPad),
                   children: _buildLogsSection(context, items),
                 ),
               ),
@@ -86,17 +90,22 @@ class HistoryPage extends StatelessWidget {
       );
     }
 
-    return RefreshIndicator(
-      onRefresh: () async => controller.refreshHistory(),
-      child: ListView(
-        padding: EdgeInsets.fromLTRB(16, 8, 16, isExpanded ? 24 : 112),
-        children: [
-          if (recent.isNotEmpty) ...[
-            ..._buildRecentSection(context, recent),
-            const SizedBox(height: 14),
-          ],
-          ..._buildLogsSection(context, items),
-        ],
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 680),
+        child: RefreshIndicator(
+          onRefresh: () async => controller.refreshHistory(),
+          child: ListView(
+            padding: EdgeInsets.fromLTRB(16, 8, 16, bottomPad),
+            children: [
+              if (recent.isNotEmpty) ...[
+                ..._buildRecentSection(context, recent),
+                const SizedBox(height: 14),
+              ],
+              ..._buildLogsSection(context, items),
+            ],
+          ),
+        ),
       ),
     );
   }
