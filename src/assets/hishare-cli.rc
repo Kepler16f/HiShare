@@ -1,3 +1,5 @@
+#pragma code_page(65001)
+
 1 ICON "assets/hishare.ico"
 
 1 VERSIONINFO
@@ -14,7 +16,7 @@ BEGIN
         BLOCK "080404B0"
         BEGIN
             VALUE "CompanyName", "LCH"
-            VALUE "FileDescription", "HiShare（命令行）"
+            VALUE "FileDescription", "HiShare（Windows ARM64 命令行）"
             VALUE "FileVersion", "1.8.6"
             VALUE "InternalName", "hishare-cli"
             VALUE "LegalCopyright", "Copyright (c) 2026 LCH"

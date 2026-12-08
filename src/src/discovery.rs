@@ -231,7 +231,7 @@ pub fn parse_discovery_beacon(
     if lans.iter().any(|nic| nic.ip == src) {
         return Err(Error::Protocol("本机自己的广播".into()));
     }
-    if !lans.iter().any(|nic| nic.contains(src)) {
+    if !crate::net::campus_allows(lans, src) {
         return Err(Error::Protocol("源地址不在本网段".into()));
     }
     if data.len() < 4 || data[0] >> 6 != 1 || (data[0] & 0x0F) > 8 {

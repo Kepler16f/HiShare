@@ -96,7 +96,22 @@ if (-not $env:RUSTUP_HOME) {
     if (Test-Path (Join-Path $rustupRoot 'toolchains')) { $env:RUSTUP_HOME = $rustupRoot }
 }
 
-# ---------------------------------------------------------------- windres
+# ---------------------------------------------------------------- rc.exe / windres
+$rcExe = $null
+$kitsBin = 'C:\Program Files (x86)\Windows Kits\10\bin'
+if (Test-Path $kitsBin) {
+    $sdkArch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
+    $verDirs = Get-ChildItem -Path $kitsBin -Directory -ErrorAction SilentlyContinue |
+               Sort-Object Name -Descending
+    foreach ($v in $verDirs) {
+        $cand = Join-Path $v.FullName "$sdkArch\rc.exe"
+        if (Test-Path $cand) { $rcExe = $cand; break }
+    }
+}
+if ($rcExe) {
+    $env:HISHARE_RC = $rcExe
+}
+
 $windresRoots = @(
     'C:\w64devkit\bin',
     'C:\msys64\mingw64\bin',
@@ -105,16 +120,18 @@ $windresRoots = @(
     'E:\work\soft\w64devkit\bin',
     'D:\soft\w64devkit\bin'
 )
-$windres = Find-Tool -Name 'windres.exe' -EnvOverride 'HISHARE_WINDRES' -SearchRoots $windresRoots -Hint @'
-windres is optional: without it the exe has no icon and no version resource.
-Install w64devkit (or any mingw-w64 build) and set HISHARE_WINDRES:
-  $env:HISHARE_WINDRES = 'C:\w64devkit\bin\windres.exe'
+$windres = $null
+if (-not $rcExe) {
+    $windres = Find-Tool -Name 'windres.exe' -EnvOverride 'HISHARE_WINDRES' -SearchRoots $windresRoots -Hint @'
+rc.exe (Windows SDK) or windres is optional: without it the exe has no icon and no version resource.
+Install Windows SDK or w64devkit and set HISHARE_RC or HISHARE_WINDRES.
 '@
+}
 if ($windres) {
     $env:PATH = "$(Split-Path $windres -Parent);$env:PATH"
     $env:HISHARE_WINDRES = $windres
-} else {
-    Write-Host "[warn] building without windres - exe will have no icon / version info"
+} elseif (-not $rcExe) {
+    Write-Host "[warn] building without rc.exe/windres - exe will have no icon / version info"
 }
 
 # ---------------------------------------------------------------- target dir

@@ -90,6 +90,29 @@ pub fn nics() -> Vec<Nic> {
     Vec::new()
 }
 
+pub fn is_private_lan(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_private() || (o[0] == 100 && (o[1] & 0xC0) == 64)
+}
+
+pub fn same_campus_class(local: Ipv4Addr, peer: Ipv4Addr) -> bool {
+    let a = local.octets();
+    let b = peer.octets();
+    // 10.0.0.0/8 campus networks (e.g. 10.194.x.x <-> 10.195.x.x) or 100.64.0.0/10 CGNAT
+    (a[0] == 10 && b[0] == 10)
+        || (a[0] == 100 && (a[1] & 0xC0) == 64 && b[0] == 100 && (b[1] & 0xC0) == 64)
+}
+
+pub fn campus_allows(lans: &[Nic], ip: Ipv4Addr) -> bool {
+    if lans.iter().any(|nic| nic.contains(ip)) {
+        return true;
+    }
+    if crate::env::present("HISHARE_CAMPUS") && !lans.is_empty() && is_private_lan(ip) {
+        return true;
+    }
+    lans.iter().any(|nic| same_campus_class(nic.ip, ip))
+}
+
 pub fn lans() -> Vec<Nic> {
     nics()
 }
@@ -98,7 +121,7 @@ pub fn allows(ip: Ipv4Addr) -> bool {
     if ip.is_loopback() {
         return true;
     }
-    nics().iter().any(|nic| nic.contains(ip))
+    campus_allows(&nics(), ip)
 }
 
 pub fn text() -> String {

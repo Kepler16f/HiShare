@@ -803,7 +803,11 @@ fn spawn_advertiser(identity: String, name: String) {
                             }
                             last_answer.push((host.clone(), Instant::now()));
                         }
-                        if let Some(nic) = lans.iter().find(|nic| nic.contains(src)) {
+                        if let Some(nic) = lans
+                            .iter()
+                            .find(|nic| nic.contains(src))
+                            .or_else(|| lans.first())
+                        {
                             let me = nic.ip.to_string();
                             let answer = discovery::discovery_beacon(
                                 &me,

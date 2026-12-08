@@ -1,0 +1,3 @@
+-keep class com.hashare.hashare.** { *; }
+-keep class io.flutter.** { *; }
+-dontwarn io.flutter.**

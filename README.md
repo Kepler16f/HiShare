@@ -1,3 +1,12 @@
+> **Kepler16f 跨平台移植分支（Windows on ARM64 + Android 版 hAshare）**
+>
+> 本仓库 Fork 自上游 [SoulLinkIly/HiShare](https://github.com/SoulLinkIly/HiShare)（原作者 **LCH**），遵循原项目 [PolyForm Noncommercial 1.0.0](LICENSE) 许可协议（个人及非商业使用免费）。
+>
+> - **Windows on ARM64**：适配 MSVC arch64-pc-windows-msvc 与 Windows SDK ARM64 c.exe，提供 Inno Setup ARM64 安装程序（[installer/HiShare-ARM64.iss](installer/HiShare-ARM64.iss)），并支持校园网跨网段（如 10.194 ↔ 10.195）互通。
+> - **Android 版 hAshare**：位于 [android-hashare/](android-hashare/)，移植 HiShare Rust 核心协议栈为原生 rm64-v8a FFI 库，采用液态玻璃悬浮导航 UI、支持横屏与折叠屏折痕避让、深浅色自适应图标、系统分享菜单、应用内检查更新与后台下载、以及校园网单播探测发现（可与鸿蒙手机 / iPad / Windows HiShare / 其他 hAshare 互通）。
+> - **安装包下载**：见 [Releases](https://github.com/Kepler16f/HiShare/releases)。
+
+---
 # HiShare 1.8.6 · Windows 端
 
 在 Windows 上直接和**鸿蒙手机**、**iPad / iPhone** 互传文件。局域网直连，

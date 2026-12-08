@@ -1,0 +1,371 @@
+import 'package:flutter/material.dart';
+
+import '../core/app_controller.dart';
+import 'liquid_glass.dart';
+
+class SettingsPage extends StatelessWidget {
+  final AppController controller;
+  final bool isExpanded;
+  final double hingeGap;
+
+  const SettingsPage({
+    super.key,
+    required this.controller,
+    required this.isExpanded,
+    this.hingeGap = 16,
+  });
+
+  Future<void> _editName(BuildContext context) async {
+    final ctrl = TextEditingController(text: controller.snapshot.deviceName);
+    final res = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('设备显示名称'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          maxLength: 32,
+          decoration: const InputDecoration(
+            border: OutlineInputBorder(),
+            hintText: '输入对端设备看到的名称',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    if (res != null && res.trim().isNotEmpty) {
+      await controller.updateDeviceName(res.trim());
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (isExpanded) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(8, 8, 16, 16),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: ListView(
+                padding: const EdgeInsets.only(bottom: 24),
+                children: [
+                  _buildGeneralSection(context),
+                  const SizedBox(height: 14),
+                  _buildAdvancedSection(context),
+                ],
+              ),
+            ),
+            SizedBox(width: hingeGap),
+            Expanded(
+              child: ListView(
+                padding: const EdgeInsets.only(bottom: 24),
+                children: [
+                  _buildAboutSection(context),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 112),
+      children: [
+        _buildGeneralSection(context),
+        const SizedBox(height: 14),
+        _buildAdvancedSection(context),
+        const SizedBox(height: 14),
+        _buildAboutSection(context),
+      ],
+    );
+  }
+
+  Widget _buildGeneralSection(BuildContext context) {
+    final snap = controller.snapshot;
+    return _sectionCard(
+      context,
+      title: '常规设置',
+      children: [
+        ListTile(
+          leading: const Icon(Icons.badge_outlined),
+          title: const Text('本机名称'),
+          subtitle: Text(snap.deviceName),
+          trailing: const Icon(Icons.chevron_right_rounded),
+          onTap: () => _editName(context),
+        ),
+        const Divider(height: 1),
+        SwitchListTile(
+          secondary: const Icon(Icons.bolt_rounded),
+          title: const Text('自动接收文件'),
+          subtitle: const Text('开启后跳过 30 秒确认弹窗直接保存来件'),
+          value: snap.autoAccept,
+          onChanged: controller.setAutoAccept,
+        ),
+        const Divider(height: 1),
+        ListTile(
+          leading: const Icon(Icons.download_done_rounded),
+          title: const Text('文件保存位置'),
+          subtitle: Text('${controller.publicDirLabel}（自动同步系统下载目录）'),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildAdvancedSection(BuildContext context) {
+    final snap = controller.snapshot;
+    final nics = controller.lanInterfaces;
+    final cs = Theme.of(context).colorScheme;
+
+    return LiquidGlassCard(
+      borderRadius: 22,
+      child: Theme(
+        data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+        child: ExpansionTile(
+          initiallyExpanded: false,
+          leading: Icon(Icons.tune_rounded, color: cs.primary),
+          title: const Text(
+            '高级设置',
+            style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
+          ),
+          subtitle: Text(
+            '网卡诊断、协议端口与设备指纹',
+            style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+          ),
+          children: [
+            const Divider(height: 1),
+            SwitchListTile(
+              secondary: const Icon(Icons.school_outlined),
+              title: const Text('校园网跨网段与单播探测'),
+              subtitle: const Text(
+                '放行 10.x / 172.16.x / 192.168.x 等跨子网私网设备，刷新时单播扫同 /24 绕过 AP 广播拦截',
+              ),
+              value: snap.campusMode,
+              onChanged: controller.setCampusMode,
+            ),
+            if (snap.probeIps.isNotEmpty) ...[
+              const Divider(height: 1),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '已保存的校园网单播探测 IP',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: cs.onSurfaceVariant,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final ip in snap.probeIps)
+                          InputChip(
+                            label: Text(
+                              ip,
+                              style: const TextStyle(
+                                  fontSize: 12, fontFamily: 'monospace'),
+                            ),
+                            onDeleted: () => controller.removeProbeIp(ip),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            const Divider(height: 1),
+            ListTile(
+              leading: const Icon(Icons.fingerprint_rounded),
+              title: const Text('设备身份指纹'),
+              subtitle: Text(
+                snap.identityShort.isEmpty ? '初始化中...' : snap.identityShort,
+                style: const TextStyle(fontFamily: 'monospace'),
+              ),
+            ),
+            const Divider(height: 1),
+            ListTile(
+              leading: const Icon(Icons.router_outlined),
+              title: const Text('协议端口'),
+              subtitle: Text('TCP ${snap.port}（传文件） · UDP 5684（设备发现）'),
+            ),
+            const Divider(height: 1),
+            ListTile(
+              leading: const Icon(Icons.wifi_rounded),
+              title: const Text('已检测到的局域网网卡'),
+              subtitle: Text(
+                nics.isEmpty
+                    ? '未检测到活动 Wi-Fi / 局域网 IPv4'
+                    : nics
+                        .map((n) => '${n['name']}: ${n['ip']} / ${n['mask']}')
+                        .join('\n'),
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+              ),
+              trailing: IconButton(
+                icon: const Icon(Icons.refresh_rounded),
+                onPressed: controller.triggerRefresh,
+                tooltip: '刷新网卡',
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAboutSection(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    return _sectionCard(
+      context,
+      title: '关于 hAshare',
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+          child: Row(
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(14),
+                child: Image.asset(
+                  isDark ? 'assets/icon_dark.png' : 'assets/icon_light.png',
+                  width: 50,
+                  height: 50,
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'hAshare',
+                      style: TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '跨生态局域网快传 · 鸿蒙 / iPad / HiShare 互通',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        const Divider(height: 1),
+        ListTile(
+          leading: const Icon(Icons.new_releases_outlined),
+          title: const Text('版本号'),
+          subtitle: Text(
+            controller.downloadingUpdate
+                ? 'v${controller.appVersion} · 正在后台下载新版本...'
+                : 'v${controller.appVersion}（点击检查应用内更新）',
+          ),
+          trailing: controller.checkingUpdate
+              ? const SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2.2),
+                )
+              : FilledButton.tonal(
+                  onPressed: () => controller.checkForUpdates(silent: false),
+                  child: const Text('检查更新'),
+                ),
+          onTap: controller.checkingUpdate
+              ? null
+              : () => controller.checkForUpdates(silent: false),
+        ),
+        const Divider(height: 1),
+        SwitchListTile(
+          secondary: const Icon(Icons.system_update_outlined),
+          title: const Text('启动时检查更新'),
+          subtitle: const Text('打开应用时自动检查 GitHub 新版本并支持后台下载'),
+          value: controller.autoCheckUpdate,
+          onChanged: controller.setAutoCheckUpdate,
+        ),
+        const Divider(height: 1),
+        ListTile(
+          leading: const Icon(Icons.person_outline_rounded),
+          title: const Text('开发者'),
+          subtitle: const Text(AppController.developerName),
+        ),
+        const Divider(height: 1),
+        ListTile(
+          leading: const Icon(Icons.code_rounded),
+          title: const Text('本项目仓库'),
+          subtitle: const Text(AppController.projectRepoUrl),
+          trailing: const Icon(Icons.open_in_new_rounded, size: 18),
+          onTap: () => controller.openUrl(AppController.projectRepoUrl),
+        ),
+        const Divider(height: 1),
+        ListTile(
+          leading: const Icon(Icons.account_tree_outlined),
+          title: const Text('上游项目仓库（HiShare）'),
+          subtitle: const Text(AppController.upstreamRepoUrl),
+          trailing: const Icon(Icons.open_in_new_rounded, size: 18),
+          onTap: () => controller.openUrl(AppController.upstreamRepoUrl),
+        ),
+        const Divider(height: 1),
+        Padding(
+          padding: const EdgeInsets.all(14),
+          child: Text(
+            '核心协议移植自上游开源项目 HiShare（Copyright (c) 2026 LCH · github.com/SoulLinkIly/HiShare），遵循 PolyForm Noncommercial 1.0.0 许可协议，仅供个人及非商业用途。',
+            style: TextStyle(
+              fontSize: 11.5,
+              color: cs.onSurfaceVariant,
+              height: 1.45,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _sectionCard(
+    BuildContext context, {
+    required String title,
+    required List<Widget> children,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(left: 6, bottom: 8),
+          child: Text(
+            title,
+            style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                  color: cs.primary,
+                  fontWeight: FontWeight.w700,
+                ),
+          ),
+        ),
+        LiquidGlassCard(
+          borderRadius: 22,
+          child: Column(children: children),
+        ),
+      ],
+    );
+  }
+}
