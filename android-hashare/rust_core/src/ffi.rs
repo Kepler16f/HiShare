@@ -25,6 +25,20 @@ struct PendingConfirm {
     decision: Arc<AtomicI32>,
 }
 
+struct PendingP2p {
+    id: u64,
+    ssid: String,
+    passphrase: String,
+    go_ip: String,
+}
+
+struct P2pResult {
+    id: u64,
+    ok: bool,
+    local_ip: String,
+    error: String,
+}
+
 struct Engine {
     running: AtomicBool,
     discovery_alive: AtomicBool,
@@ -50,6 +64,10 @@ struct Engine {
     dismissed_subnets: Mutex<Vec<[u8; 3]>>,
     pending_confirm: Mutex<Option<PendingConfirm>>,
     next_confirm_id: AtomicU64,
+    pending_p2p: Mutex<Option<PendingP2p>>,
+    p2p_result: Mutex<Option<P2pResult>>,
+    next_p2p_id: AtomicU64,
+    p2p_disconnect_seq: AtomicU64,
     events: Mutex<Vec<serde_json::Value>>,
     active_conns: Arc<AtomicUsize>,
 }
@@ -81,6 +99,10 @@ impl Engine {
             dismissed_subnets: Mutex::new(Vec::new()),
             pending_confirm: Mutex::new(None),
             next_confirm_id: AtomicU64::new(1),
+            pending_p2p: Mutex::new(None),
+            p2p_result: Mutex::new(None),
+            next_p2p_id: AtomicU64::new(1),
+            p2p_disconnect_seq: AtomicU64::new(0),
             events: Mutex::new(Vec::new()),
             active_conns: Arc::new(AtomicUsize::new(0)),
         }
@@ -377,6 +399,84 @@ enum ProbeState {
 pub(crate) fn active_listen_port() -> u16 {
     let p = engine().port.load(Ordering::SeqCst);
     if p == 0 { discovery::PORT } else { p }
+}
+
+pub(crate) struct P2pSessionGuard;
+impl Drop for P2pSessionGuard {
+    fn drop(&mut self) {
+        engine().p2p_disconnect_seq.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn connect_p2p_for_recv(
+    ssid: &str,
+    passphrase: &str,
+    go_ip: &str,
+    timeout: Duration,
+) -> std::result::Result<(String, P2pSessionGuard), String> {
+    let eng = engine();
+    let id = eng.next_p2p_id.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut res_slot) = eng.p2p_result.lock() {
+        *res_slot = None;
+    }
+    if let Ok(mut req_slot) = eng.pending_p2p.lock() {
+        *req_slot = Some(PendingP2p {
+            id,
+            ssid: ssid.to_string(),
+            passphrase: passphrase.to_string(),
+            go_ip: go_ip.to_string(),
+        });
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut outcome: Option<std::result::Result<String, String>> = None;
+    while Instant::now() < deadline {
+        if !eng.running.load(Ordering::SeqCst) {
+            outcome = Some(Err("service_stopped".to_string()));
+            break;
+        }
+        if crate::receive::is_recv_cancelled() {
+            outcome = Some(Err("cancelled".to_string()));
+            break;
+        }
+        if let Ok(mut res_slot) = eng.p2p_result.lock() {
+            if let Some(res) = res_slot.as_ref() {
+                if res.id == id {
+                    let out = if res.ok && !res.local_ip.is_empty() {
+                        Ok(res.local_ip.clone())
+                    } else {
+                        Err(if res.error.is_empty() {
+                            "p2p_failed".to_string()
+                        } else {
+                            res.error.clone()
+                        })
+                    };
+                    *res_slot = None;
+                    outcome = Some(out);
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    if let Ok(mut req_slot) = eng.pending_p2p.lock() {
+        if req_slot.as_ref().map(|r| r.id) == Some(id) {
+            *req_slot = None;
+        }
+    }
+
+    match outcome {
+        Some(Ok(ip)) => Ok((ip, P2pSessionGuard)),
+        Some(Err(e)) => {
+            eng.p2p_disconnect_seq.fetch_add(1, Ordering::SeqCst);
+            Err(e)
+        }
+        None => {
+            eng.p2p_disconnect_seq.fetch_add(1, Ordering::SeqCst);
+            Err("bridge_timeout".to_string())
+        }
+    }
 }
 
 fn probe_stream(stream: &TcpStream, sink: &mut Vec<u8>) -> ProbeState {
@@ -1504,6 +1604,32 @@ pub extern "C" fn hashare_respond_confirm(confirm_id: u64, accept: i32) -> i32 {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn hashare_complete_p2p(
+    req_id: u64,
+    ok: i32,
+    local_ip: *const c_char,
+    error: *const c_char,
+) -> i32 {
+    let eng = engine();
+    let ip = cstr_to_string(local_ip).unwrap_or_default().trim().to_string();
+    let err = cstr_to_string(error).unwrap_or_default().trim().to_string();
+    if let Ok(mut req_slot) = eng.pending_p2p.lock() {
+        if req_slot.as_ref().map(|r| r.id) == Some(req_id) {
+            *req_slot = None;
+        }
+    }
+    if let Ok(mut res_slot) = eng.p2p_result.lock() {
+        *res_slot = Some(P2pResult {
+            id: req_id,
+            ok: ok != 0 && !ip.is_empty(),
+            local_ip: ip,
+            error: err,
+        });
+    }
+    0
+}
+
+#[no_mangle]
 pub extern "C" fn hashare_cancel_recv() -> i32 {
     crate::receive::request_cancel_recv();
     0
@@ -1701,6 +1827,22 @@ pub extern "C" fn hashare_poll_state() -> *mut c_char {
         .map(|s| s.clone())
         .unwrap_or_default();
 
+    let pending_p2p = eng
+        .pending_p2p
+        .lock()
+        .ok()
+        .and_then(|slot| {
+            slot.as_ref().map(|r| {
+                serde_json::json!({
+                    "id": r.id,
+                    "ssid": r.ssid,
+                    "passphrase": r.passphrase,
+                    "go_ip": r.go_ip,
+                })
+            })
+        })
+        .unwrap_or(serde_json::Value::Null);
+
     let payload = serde_json::json!({
         "running": eng.running.load(Ordering::SeqCst),
         "port": eng.port.load(Ordering::SeqCst),
@@ -1721,6 +1863,8 @@ pub extern "C" fn hashare_poll_state() -> *mut c_char {
         "identity_short": identity_short,
         "peers": peers,
         "pending_confirm": pending_confirm,
+        "pending_p2p": pending_p2p,
+        "p2p_disconnect_seq": eng.p2p_disconnect_seq.load(Ordering::SeqCst),
         "active_transfers": active_transfers,
         "events": events,
     });

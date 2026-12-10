@@ -125,6 +125,26 @@ class NativeBridge {
     await _channel.invokeMethod('setCampusMode', {'enabled': enabled});
   }
 
+  static Future<Map<String, dynamic>> connectWifiP2p({
+    required String ssid,
+    required String passphrase,
+    required String goIp,
+  }) async {
+    final map = await _channel.invokeMapMethod<String, dynamic>(
+      'connectWifiP2p',
+      {
+        'ssid': ssid,
+        'passphrase': passphrase,
+        'goIp': goIp,
+      },
+    );
+    return map ?? {'ok': false, 'error': 'null_response'};
+  }
+
+  static Future<void> disconnectWifiP2p() async {
+    await _channel.invokeMethod('disconnectWifiP2p');
+  }
+
   static Future<void> savePorts(int tcpPort, int udpPort) async {
     await _channel.invokeMethod('savePorts', {
       'tcpPort': tcpPort,

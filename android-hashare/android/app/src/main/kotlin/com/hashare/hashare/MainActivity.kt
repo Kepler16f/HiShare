@@ -13,6 +13,8 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
 import android.net.Uri
+import android.net.wifi.p2p.WifiP2pConfig
+import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -37,6 +39,10 @@ import java.net.NetworkInterface
 import java.net.URL
 import java.util.Collections
 import java.util.TimeZone
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : FlutterActivity() {
 
@@ -53,11 +59,15 @@ class MainActivity : FlutterActivity() {
         private const val REQ_PICK_FILES = 9101
         private const val REQ_NOTIF_PERM = 9102
         private const val REQ_PICK_SAVE_DIR = 9103
+        private const val REQ_P2P_PERM = 9104
     }
 
     private var methodChannel: MethodChannel? = null
     private var pendingPickResult: MethodChannel.Result? = null
     private var pendingDirResult: MethodChannel.Result? = null
+    private val pendingP2pPermCallbacks = mutableListOf<(Boolean) -> Unit>()
+    private var wifiP2pManager: WifiP2pManager? = null
+    private var wifiP2pChannel: WifiP2pManager.Channel? = null
     private val pendingSharedPaths = mutableListOf<String>()
     private var activeDownloadId: Long = -1L
     private var activeDownloadFile: File? = null
@@ -94,6 +104,7 @@ class MainActivity : FlutterActivity() {
         handleIncomingIntent(intent, notifyFlutter = false)
         requestNotificationPermissionIfNeeded()
         registerDownloadReceiver()
+        runCatching { ensureP2pChannel() }
     }
 
     override fun onDestroy() {
@@ -146,6 +157,9 @@ class MainActivity : FlutterActivity() {
                     val tcpPort = prefs.getInt(KEY_TCP_PORT, 5684)
                     val udpPort = prefs.getInt(KEY_UDP_PORT, 5684)
                     val campusMode = prefs.getBoolean(KEY_CAMPUS_MODE, false)
+                    if (campusMode) {
+                        requestWifiP2pPermissionIfNeeded()
+                    }
                     val tzOffsetSecs = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000L
                     val pkgInfo = runCatching {
                         packageManager.getPackageInfo(packageName, 0)
@@ -171,6 +185,24 @@ class MainActivity : FlutterActivity() {
                     val enabled = call.argument<Boolean>("enabled") ?: false
                     getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                         .edit().putBoolean(KEY_CAMPUS_MODE, enabled).apply()
+                    if (enabled) {
+                        requestWifiP2pPermissionIfNeeded()
+                    }
+                    result.success(true)
+                }
+
+                "connectWifiP2p" -> {
+                    val ssid = call.argument<String>("ssid")?.trim() ?: ""
+                    val passphrase = call.argument<String>("passphrase")?.trim() ?: ""
+                    val goIp = call.argument<String>("goIp")?.trim() ?: "192.168.49.1"
+                    Thread {
+                        val res = connectWifiP2pGroupBlocking(ssid, passphrase, goIp)
+                        runOnUiThread { result.success(res) }
+                    }.start()
+                }
+
+                "disconnectWifiP2p" -> {
+                    disconnectWifiP2pGroup()
                     result.success(true)
                 }
 
@@ -480,8 +512,240 @@ class MainActivity : FlutterActivity() {
         return "${(mask ushr 24) and 0xFF}.${(mask ushr 16) and 0xFF}.${(mask ushr 8) and 0xFF}.${mask and 0xFF}"
     }
 
+    private fun p2pRequiredPermission(): String {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.NEARBY_WIFI_DEVICES
+        } else {
+            Manifest.permission.ACCESS_FINE_LOCATION
+        }
+    }
+
+    private fun hasWifiP2pPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            p2pRequiredPermission()
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestWifiP2pPermissionIfNeeded(callback: ((Boolean) -> Unit)? = null) {
+        if (hasWifiP2pPermission()) {
+            callback?.invoke(true)
+            return
+        }
+        runOnUiThread {
+            if (hasWifiP2pPermission()) {
+                callback?.invoke(true)
+                return@runOnUiThread
+            }
+            val shouldRequest = synchronized(pendingP2pPermCallbacks) {
+                val empty = pendingP2pPermCallbacks.isEmpty()
+                if (callback != null) {
+                    pendingP2pPermCallbacks.add(callback)
+                }
+                empty
+            }
+            if (shouldRequest) {
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(p2pRequiredPermission()),
+                    REQ_P2P_PERM
+                )
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_P2P_PERM) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            val callbacks = synchronized(pendingP2pPermCallbacks) {
+                val copy = pendingP2pPermCallbacks.toList()
+                pendingP2pPermCallbacks.clear()
+                copy
+            }
+            callbacks.forEach { it.invoke(granted) }
+        }
+    }
+
+    @Synchronized
+    private fun ensureP2pChannel(): Pair<WifiP2pManager, WifiP2pManager.Channel>? {
+        val mgr = wifiP2pManager
+            ?: (applicationContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager)
+                ?.also { wifiP2pManager = it }
+            ?: return null
+        val ch = wifiP2pChannel
+            ?: mgr.initialize(applicationContext, mainLooper) {
+                synchronized(this@MainActivity) {
+                    wifiP2pChannel = null
+                }
+            }?.also { wifiP2pChannel = it }
+            ?: return null
+        return Pair(mgr, ch)
+    }
+
+    private fun findP2pClientIp(goIp: String): Pair<String, String>? {
+        val parts = goIp.trim().split(".")
+        val goPrefix = if (parts.size == 4) "${parts[0]}.${parts[1]}.${parts[2]}." else "192.168.49."
+        val ifaces = runCatching { Collections.list(NetworkInterface.getNetworkInterfaces()) }.getOrNull()
+            ?: return null
+        for (iface in ifaces) {
+            val up = runCatching { iface.isUp && !iface.isLoopback }.getOrDefault(false)
+            if (!up) continue
+            for (ia in iface.interfaceAddresses) {
+                val addr = ia.address
+                if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                    val ip = addr.hostAddress ?: continue
+                    if (ip != goIp && ip.startsWith(goPrefix)) {
+                        return Pair(ip, iface.name)
+                    }
+                }
+            }
+        }
+        for (iface in ifaces) {
+            val up = runCatching { iface.isUp && !iface.isLoopback }.getOrDefault(false)
+            if (!up) continue
+            if (!iface.name.lowercase().contains("p2p")) continue
+            for (ia in iface.interfaceAddresses) {
+                val addr = ia.address
+                if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                    val ip = addr.hostAddress ?: continue
+                    if (ip != goIp) {
+                        return Pair(ip, iface.name)
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    @Suppress("MissingPermission")
+    private fun connectWifiP2pGroupBlocking(
+        ssid: String,
+        passphrase: String,
+        goIp: String
+    ): Map<String, Any?> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return mapOf("ok" to false, "error" to "sdk_below_29")
+        }
+        if (!ssid.startsWith("DIRECT-") || passphrase.length < 8) {
+            return mapOf("ok" to false, "error" to "invalid_p2p_credentials")
+        }
+
+        findP2pClientIp(goIp)?.let { (ip, iface) ->
+            return mapOf("ok" to true, "ip" to ip, "iface" to iface)
+        }
+
+        if (!hasWifiP2pPermission()) {
+            val permLatch = CountDownLatch(1)
+            val grantedRef = AtomicBoolean(false)
+            requestWifiP2pPermissionIfNeeded { granted ->
+                grantedRef.set(granted)
+                permLatch.countDown()
+            }
+            permLatch.await(10, TimeUnit.SECONDS)
+            if (!grantedRef.get() && !hasWifiP2pPermission()) {
+                return mapOf("ok" to false, "error" to "perm_denied")
+            }
+        }
+
+        val (mgr, ch) = ensureP2pChannel()
+            ?: return mapOf("ok" to false, "error" to "p2p_unavailable")
+
+        // Check if an older/stale group is active; if it matches target SSID we only wait for DHCP.
+        val sameGroupAlready = AtomicBoolean(false)
+        val removedOldGroup = AtomicBoolean(false)
+        val groupCheckLatch = CountDownLatch(1)
+        runCatching {
+            mgr.requestGroupInfo(ch) { group ->
+                if (group != null) {
+                    if (group.networkName == ssid) {
+                        sameGroupAlready.set(true)
+                        groupCheckLatch.countDown()
+                    } else {
+                        removedOldGroup.set(true)
+                        mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
+                            override fun onSuccess() {
+                                groupCheckLatch.countDown()
+                            }
+                            override fun onFailure(reason: Int) {
+                                groupCheckLatch.countDown()
+                            }
+                        })
+                    }
+                } else {
+                    groupCheckLatch.countDown()
+                }
+            }
+        }.onFailure { groupCheckLatch.countDown() }
+        groupCheckLatch.await(1500, TimeUnit.MILLISECONDS)
+        if (removedOldGroup.get()) {
+            Thread.sleep(250)
+        }
+
+        if (!sameGroupAlready.get()) {
+            val config = try {
+                WifiP2pConfig.Builder()
+                    .setNetworkName(ssid)
+                    .setPassphrase(passphrase)
+                    .build()
+            } catch (e: Throwable) {
+                return mapOf("ok" to false, "error" to "config_err:${e.message}")
+            }
+
+            val connectFailure = AtomicInteger(-1)
+            val tryConnectOnce = {
+                val latch = CountDownLatch(1)
+                connectFailure.set(-1)
+                mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        latch.countDown()
+                    }
+                    override fun onFailure(reason: Int) {
+                        connectFailure.set(reason)
+                        latch.countDown()
+                    }
+                })
+                latch.await(2500, TimeUnit.MILLISECONDS)
+                connectFailure.get()
+            }
+
+            var failCode = tryConnectOnce()
+            if (failCode != -1) {
+                runCatching { mgr.cancelConnect(ch, null) }
+                runCatching { mgr.removeGroup(ch, null) }
+                Thread.sleep(450)
+                failCode = tryConnectOnce()
+            }
+            if (failCode != -1) {
+                return mapOf("ok" to false, "error" to "connect_fail_$failCode")
+            }
+        }
+
+        val deadline = System.currentTimeMillis() + 12_500L
+        while (System.currentTimeMillis() < deadline) {
+            findP2pClientIp(goIp)?.let { (ip, iface) ->
+                return mapOf("ok" to true, "ip" to ip, "iface" to iface)
+            }
+            Thread.sleep(120)
+        }
+        return mapOf("ok" to false, "error" to "dhcp_timeout")
+    }
+
+    @Suppress("MissingPermission")
+    private fun disconnectWifiP2pGroup() {
+        val pair = ensureP2pChannel() ?: return
+        val (mgr, ch) = pair
+        runCatching { mgr.cancelConnect(ch, null) }
+        runCatching { mgr.removeGroup(ch, null) }
+    }
+
     private fun collectLanInterfaces(): List<Map<String, String>> {
-        val out = mutableListOf<Map<String, String>>()
+        val primary = mutableListOf<Map<String, String>>()
+        val secondaryP2p = mutableListOf<Map<String, String>>()
         try {
             val ifaces = Collections.list(NetworkInterface.getNetworkInterfaces())
             for (iface in ifaces) {
@@ -490,18 +754,25 @@ class MainActivity : FlutterActivity() {
                 if (lname.startsWith("rmnet") || lname.startsWith("ccmni") || lname.startsWith("tun") || lname.startsWith("ppp")) {
                     continue
                 }
+                val isP2p = lname.contains("p2p")
                 for (ia in iface.interfaceAddresses) {
                     val addr = ia.address
                     if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
                         val ip = addr.hostAddress ?: continue
                         val mask = prefixToMask(ia.networkPrefixLength)
-                        out.add(mapOf("ip" to ip, "mask" to mask, "name" to iface.name))
+                        val entry = mapOf("ip" to ip, "mask" to mask, "name" to iface.name)
+                        if (isP2p) {
+                            secondaryP2p.add(entry)
+                        } else {
+                            primary.add(entry)
+                        }
                     }
                 }
             }
         } catch (_: Throwable) {
         }
-        return out
+        primary.addAll(secondaryP2p)
+        return primary
     }
 
     private fun sendCacheDir(): File {

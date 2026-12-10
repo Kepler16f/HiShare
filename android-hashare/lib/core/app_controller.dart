@@ -48,6 +48,8 @@ class AppController extends ChangeNotifier {
 
   Timer? _pollTimer;
   Timer? _nicTimer;
+  int _handlingP2pReqId = 0;
+  int _handledP2pDisconnectSeq = 0;
 
   void Function(CoreEvent ev)? onEventToast;
   void Function(UpdateCheckResult result)? onUpdateAvailable;
@@ -443,12 +445,59 @@ class AppController extends ChangeNotifier {
     try {
       final next = _ffi.pollState();
       snapshot = next;
+      final p2pReq = next.pendingP2p;
+      if (p2pReq != null && p2pReq.id > 0) {
+        _handledP2pDisconnectSeq = next.p2pDisconnectSeq;
+        if (p2pReq.id != _handlingP2pReqId) {
+          _handlingP2pReqId = p2pReq.id;
+          _handleP2pConnect(p2pReq);
+        }
+      } else if (next.p2pDisconnectSeq > _handledP2pDisconnectSeq) {
+        _handledP2pDisconnectSeq = next.p2pDisconnectSeq;
+        _teardownP2p();
+      }
       if (next.events.isNotEmpty) {
         for (final ev in next.events) {
           _handleEvent(ev);
         }
       }
       notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<void> _handleP2pConnect(PendingP2pRequest req) async {
+    try {
+      final res = await NativeBridge.connectWifiP2p(
+        ssid: req.ssid,
+        passphrase: req.passphrase,
+        goIp: req.goIp,
+      );
+      final ok = res['ok'] == true;
+      final ip = (res['ip'] ?? '').toString();
+      final err = (res['error'] ?? '').toString();
+      if (ok && ip.isNotEmpty) {
+        await refreshLanInterfaces();
+      }
+      _ffi.completeP2p(
+        reqId: req.id,
+        ok: ok && ip.isNotEmpty,
+        localIp: ip,
+        error: err,
+      );
+    } catch (e) {
+      _ffi.completeP2p(
+        reqId: req.id,
+        ok: false,
+        localIp: '',
+        error: e.toString(),
+      );
+    }
+  }
+
+  Future<void> _teardownP2p() async {
+    try {
+      await NativeBridge.disconnectWifiP2p();
+      await refreshLanInterfaces();
     } catch (_) {}
   }
 

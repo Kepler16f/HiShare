@@ -172,6 +172,29 @@ class CoreEvent {
   }
 }
 
+class PendingP2pRequest {
+  final int id;
+  final String ssid;
+  final String passphrase;
+  final String goIp;
+
+  const PendingP2pRequest({
+    required this.id,
+    required this.ssid,
+    required this.passphrase,
+    required this.goIp,
+  });
+
+  factory PendingP2pRequest.fromJson(Map<String, dynamic> j) {
+    return PendingP2pRequest(
+      id: (j['id'] as num?)?.toInt() ?? 0,
+      ssid: (j['ssid'] ?? '').toString(),
+      passphrase: (j['passphrase'] ?? '').toString(),
+      goIp: (j['go_ip'] ?? '192.168.49.1').toString(),
+    );
+  }
+}
+
 class EngineSnapshot {
   final bool running;
   final int port;
@@ -192,6 +215,8 @@ class EngineSnapshot {
   final String identityShort;
   final List<PeerDevice> peers;
   final PendingConfirm? pendingConfirm;
+  final PendingP2pRequest? pendingP2p;
+  final int p2pDisconnectSeq;
   final List<ActiveTransfer> activeTransfers;
   final List<CoreEvent> events;
 
@@ -215,6 +240,8 @@ class EngineSnapshot {
     required this.identityShort,
     required this.peers,
     required this.pendingConfirm,
+    this.pendingP2p,
+    this.p2pDisconnectSeq = 0,
     required this.activeTransfers,
     required this.events,
   });
@@ -239,6 +266,8 @@ class EngineSnapshot {
         identityShort: '',
         peers: [],
         pendingConfirm: null,
+        pendingP2p: null,
+        p2pDisconnectSeq: 0,
         activeTransfers: [],
         events: [],
       );
@@ -251,6 +280,7 @@ class EngineSnapshot {
     final rawProbeIps = (j['probe_ips'] as List?) ?? const [];
     final rawProbeSubnets = (j['probe_subnets'] as List?) ?? const [];
     final confirmMap = j['pending_confirm'];
+    final p2pMap = j['pending_p2p'];
 
     final peers = rawPeers
         .whereType<Map<String, dynamic>>()
@@ -285,6 +315,10 @@ class EngineSnapshot {
       pendingConfirm: confirmMap is Map<String, dynamic>
           ? PendingConfirm.fromJson(confirmMap)
           : null,
+      pendingP2p: p2pMap is Map<String, dynamic>
+          ? PendingP2pRequest.fromJson(p2pMap)
+          : null,
+      p2pDisconnectSeq: (j['p2p_disconnect_seq'] as num?)?.toInt() ?? 0,
       activeTransfers: rawTransfers
           .whereType<Map<String, dynamic>>()
           .map(ActiveTransfer.fromJson)

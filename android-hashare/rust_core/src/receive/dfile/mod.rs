@@ -88,6 +88,11 @@ pub(super) fn run_session_once(
     let mut file_channel: Option<Channel> = None;
 
     let base_listen_port = crate::ffi::active_listen_port();
+    let mut data_local_ip = local_ip.clone();
+    let mut p2p_active = false;
+    let mut saw_tag9 = false;
+    let mut p2p_fail_reason: Option<String> = None;
+    let mut _p2p_guard: Option<crate::ffi::P2pSessionGuard> = None;
     let mut byte_port: Option<u16> = None;
     let mut file_port: Option<u16> = None;
     let mut saw_tag4 = false;
@@ -221,8 +226,10 @@ pub(super) fn run_session_once(
         let idle = last_progress.elapsed();
         let active_idle_limit = if header_seen {
             idle_limit()
+        } else if saw_tag9 || p2p_active {
+            Duration::from_secs(24)
         } else {
-            Duration::from_secs(8)
+            Duration::from_secs(10)
         };
 
         if idle >= active_idle_limit / 3 && !idle_warned {
@@ -269,6 +276,16 @@ pub(super) fn run_session_once(
                     format!("跨网段数据通道未连入（对端未能连接本机端口 {bp}，回包: {diag}）")
                 } else if let (Some(fp), true) = (file_port, file_channel.is_none()) {
                     format!("跨网段文件通道未连入（对端未能连接本机端口 {fp}，回包: {diag}）")
+                } else if let Some(ref p2p_err) = p2p_fail_reason {
+                    if p2p_err.contains("perm") {
+                        format!(
+                            "跨网段接收鸿蒙发送需要授予「附近设备」权限以连入鸿蒙 Wi-Fi 直连热点（{diag}）"
+                        )
+                    } else {
+                        format!(
+                            "鸿蒙端跨网段发送已切换为 Wi-Fi 直连，但本机未能连入其直连热点（请确保两台设备在附近：{diag}）"
+                        )
+                    }
                 } else if saw_tag4 && !meta_sent {
                     format!("对端在网络环境校验后中止了跨网段发送（{diag}）")
                 } else {
@@ -1061,7 +1078,12 @@ pub(super) fn run_session_once(
                             tag10_replied = true;
 
                             let addr = tlv_get(&value, 1)?.unwrap_or_default();
-                            let reply = tlv_encode(10, &tlv_encode(1, &addr)?)?;
+                            let reply_addr: &[u8] = if p2p_active {
+                                data_local_ip.as_bytes()
+                            } else {
+                                &addr
+                            };
+                            let reply = tlv_encode(10, &tlv_encode(1, reply_addr)?)?;
                             control.transmit(&transfer::seal_encrypted_frame(
                                 &session.device_hash,
                                 &key,
@@ -1178,8 +1200,21 @@ pub(super) fn run_session_once(
                             }
                         }
                     } else if tag == 9 {
+                        saw_tag9 = true;
+                        let mut p2p_ssid = String::new();
+                        let mut p2p_pwd = String::new();
+                        let mut p2p_go_ip = String::from("192.168.49.1");
                         let sub_info = tlv_list(&value)
                             .map(|subs| {
+                                for (st, sv) in &subs {
+                                    let full = String::from_utf8_lossy(sv).trim().to_string();
+                                    match *st {
+                                        1 => p2p_ssid = full,
+                                        2 => p2p_pwd = full,
+                                        3 if !full.is_empty() => p2p_go_ip = full,
+                                        _ => {}
+                                    }
+                                }
                                 subs.iter()
                                     .map(|(st, sv)| {
                                         let txt: String = String::from_utf8_lossy(sv)
@@ -1193,8 +1228,76 @@ pub(super) fn run_session_once(
                                     .join(",")
                             })
                             .unwrap_or_default();
-                        if rx_diag.len() < 12 {
+                        if rx_diag.len() < 16 {
                             rx_diag.push(format!("tag9({sub_info})"));
+                        }
+
+                        if !p2p_ssid.is_empty() && !p2p_pwd.is_empty() {
+                            match crate::ffi::connect_p2p_for_recv(
+                                &p2p_ssid,
+                                &p2p_pwd,
+                                &p2p_go_ip,
+                                Duration::from_secs(16),
+                            ) {
+                                Ok((p2p_ip, guard)) => {
+                                    if rx_diag.len() < 16 {
+                                        rx_diag.push(format!("p2p_ok({p2p_ip})"));
+                                    }
+                                    if let Ok(poke) = std::net::UdpSocket::bind(format!("{p2p_ip}:0")) {
+                                        let _ = poke.send_to(b"", format!("{p2p_go_ip}:5684"));
+                                    }
+                                    data_local_ip = p2p_ip;
+                                    p2p_active = true;
+                                    p2p_fail_reason = None;
+                                    _p2p_guard = Some(guard);
+                                    last_progress = Instant::now();
+                                    idle_warned = false;
+                                    deadline = Instant::now() + timeout;
+
+                                    match control.try_read_frame(Duration::from_millis(300)) {
+                                        Ok(Some(early_frame)) => {
+                                            control.put_back(&early_frame);
+                                        }
+                                        Ok(None) => {
+                                            let reply10 = tlv_encode(
+                                                10,
+                                                &tlv_encode(1, data_local_ip.as_bytes())?,
+                                            )?;
+                                            control.transmit(&transfer::seal_encrypted_frame(
+                                                &session.device_hash,
+                                                &key,
+                                                &reply10,
+                                                0,
+                                            )?)?;
+                                            if rx_diag.len() < 16 {
+                                                rx_diag.push(format!("tag10_tx({data_local_ip})"));
+                                            }
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
+                                }
+                                Err(err_reason) => {
+                                    if err_reason == "cancelled" || recv_cancel_requested() {
+                                        return Err(Error::Cancelled("你取消了接收".to_string()));
+                                    }
+                                    if rx_diag.len() < 16 {
+                                        rx_diag.push(format!("p2p_err({err_reason})"));
+                                    }
+                                    p2p_fail_reason = Some(err_reason);
+                                    last_progress = Instant::now();
+                                    idle_warned = false;
+                                    let fallback10 =
+                                        tlv_encode(10, &tlv_encode(1, local_ip.as_bytes())?)?;
+                                    if let Ok(pkt) = transfer::seal_encrypted_frame(
+                                        &session.device_hash,
+                                        &key,
+                                        &fallback10,
+                                        0,
+                                    ) {
+                                        let _ = control.transmit(&pkt);
+                                    }
+                                }
+                            }
                         }
                     } else if rx_diag.len() < 12 {
                         rx_diag.push(format!("m9:t{tag}({}B)", value.len()));
@@ -1338,17 +1441,21 @@ pub(super) fn run_session_once(
             };
 
             if header.0 == CHANNEL_BYTES && header.1 == 16 && header.3 == 0 {
-                if rx_diag.len() < 12 {
+                if rx_diag.len() < 16 {
                     rx_diag.push("CH16".into());
                 }
                 if value["CODE"] != 3 {
                     return Err(Error::Format);
                 }
-                let listener = Listener::bind_data(&local_ip, base_listen_port)?;
+                let listener = if p2p_active {
+                    Listener::bind_p2p(&data_local_ip, base_listen_port)?
+                } else {
+                    Listener::bind_data(&data_local_ip, base_listen_port)?
+                };
                 let port = listener.port;
                 byte_port = Some(port);
 
-                let body = build_p2p_reply(&local_ip, port);
+                let body = build_p2p_reply(&data_local_ip, port);
                 control.transmit(&transfer::seal_channel_frame(
                     &key,
                     (header.0, 16, header.2, 1, 0),
@@ -1361,7 +1468,7 @@ pub(super) fn run_session_once(
             }
 
             if header.0 == CHANNEL_BYTES && header.1 == 17 && header.3 == 0 {
-                if rx_diag.len() < 12 {
+                if rx_diag.len() < 16 {
                     rx_diag.push("CH17".into());
                 }
                 if value["CODE"] != 1538 {
@@ -1392,7 +1499,7 @@ pub(super) fn run_session_once(
                     let peer_ch = value["MY_CHANNEL_ID"].as_u64().unwrap_or(0);
 
                     if let Some(port) = file_port {
-                        let reply = file_channel_reply(port, &local_ip, Some(peer_ch));
+                        let reply = file_channel_reply(port, &data_local_ip, Some(peer_ch));
                         let mut body = reply.into_bytes();
                         body.push(0);
                         control.transmit(&transfer::seal_channel_frame(
@@ -1417,11 +1524,15 @@ pub(super) fn run_session_once(
                 }
                 file_key = Some(decode_session_key(&value)?);
 
-                let listener = Listener::bind_data(&local_ip, base_listen_port)?;
+                let listener = if p2p_active {
+                    Listener::bind_p2p(&data_local_ip, base_listen_port)?
+                } else {
+                    Listener::bind_data(&data_local_ip, base_listen_port)?
+                };
                 let port = listener.port;
                 file_port = Some(port);
                 let _ = file_port;
-                let reply = file_channel_reply(port, &local_ip, None);
+                let reply = file_channel_reply(port, &data_local_ip, None);
                 let mut body = reply.into_bytes();
                 body.push(0);
                 control.transmit(&transfer::seal_channel_frame(

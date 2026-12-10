@@ -580,6 +580,20 @@ impl Listener {
         Self::bind("0.0.0.0", 0).or_else(|_| Self::bind(local_ip, 0))
     }
 
+    /// Bind a secondary data channel specifically to the Wi-Fi Direct client IP (`192.168.49.x`)
+    /// so Android `netd` source-based policy routing (`from 192.168.49.0/24 lookup local_network`)
+    /// routes TCP SYN-ACK and DFile frames over `p2p-wlan0-*` while `wlan0` stays on campus Wi-Fi.
+    pub fn bind_p2p(p2p_ip: &str, base_port: u16) -> Result<Self> {
+        if base_port >= 1024 && base_port <= 65500 {
+            for offset in 1u16..=16u16 {
+                if let Ok(l) = Self::bind(p2p_ip, base_port + offset) {
+                    return Ok(l);
+                }
+            }
+        }
+        Self::bind(p2p_ip, 0).or_else(|_| Self::bind("0.0.0.0", 0))
+    }
+
     pub fn try_accept(&self) -> Option<Channel> {
         self.inner.set_nonblocking(true).ok()?;
         let result = self.inner.accept();

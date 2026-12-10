@@ -37,6 +37,19 @@ typedef _NoArgDart = int Function();
 typedef _RespondConfirmNative = Int32 Function(Uint64, Int32);
 typedef _RespondConfirmDart = int Function(int, int);
 
+typedef _CompleteP2pNative = Int32 Function(
+  Uint64,
+  Int32,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+);
+typedef _CompleteP2pDart = int Function(
+  int,
+  int,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+);
+
 typedef _SendFilesNative = Int32 Function(Pointer<Utf8>, Uint16, Pointer<Utf8>);
 typedef _SendFilesDart = int Function(Pointer<Utf8>, int, Pointer<Utf8>);
 
@@ -64,6 +77,7 @@ class HaShareFfi {
   late final _StrArgDart _startDeepScan;
   late final _NoArgDart _stopDeepScan;
   late final _RespondConfirmDart _respondConfirm;
+  late final _CompleteP2pDart _completeP2p;
   late final _NoArgDart _cancelRecv;
   late final _NoArgDart _cancelSend;
   late final _SendFilesDart _sendFiles;
@@ -113,6 +127,8 @@ class HaShareFfi {
         _lib.lookupFunction<_NoArgNative, _NoArgDart>('hashare_stop_deep_scan');
     _respondConfirm = _lib.lookupFunction<_RespondConfirmNative,
         _RespondConfirmDart>('hashare_respond_confirm');
+    _completeP2p = _lib.lookupFunction<_CompleteP2pNative, _CompleteP2pDart>(
+        'hashare_complete_p2p');
     _cancelRecv =
         _lib.lookupFunction<_NoArgNative, _NoArgDart>('hashare_cancel_recv');
     _cancelSend =
@@ -235,6 +251,22 @@ class HaShareFfi {
 
   int respondConfirm(int confirmId, bool accept) =>
       _respondConfirm(confirmId, accept ? 1 : 0);
+
+  int completeP2p({
+    required int reqId,
+    required bool ok,
+    required String localIp,
+    required String error,
+  }) {
+    final pIp = localIp.toNativeUtf8();
+    final pErr = error.toNativeUtf8();
+    try {
+      return _completeP2p(reqId, ok ? 1 : 0, pIp, pErr);
+    } finally {
+      calloc.free(pIp);
+      calloc.free(pErr);
+    }
+  }
 
   int cancelRecv() => _cancelRecv();
 
