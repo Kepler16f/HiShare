@@ -6,6 +6,9 @@ class DeviceInfo {
   final String recvDir;
   final String publicDirLabel;
   final bool hasCustomSaveDir;
+  final int tcpPort;
+  final int udpPort;
+  final bool campusMode;
   final int tzOffsetSecs;
   final String versionName;
   final bool autoCheckUpdate;
@@ -16,6 +19,9 @@ class DeviceInfo {
     required this.recvDir,
     required this.publicDirLabel,
     required this.hasCustomSaveDir,
+    required this.tcpPort,
+    required this.udpPort,
+    required this.campusMode,
     required this.tzOffsetSecs,
     required this.versionName,
     required this.autoCheckUpdate,
@@ -95,6 +101,9 @@ class NativeBridge {
       recvDir: (map?['recvDir'] ?? '').toString(),
       publicDirLabel: (map?['publicDirLabel'] ?? 'Download/hAshare').toString(),
       hasCustomSaveDir: map?['hasCustomSaveDir'] == true,
+      tcpPort: (map?['tcpPort'] as num?)?.toInt() ?? 5684,
+      udpPort: (map?['udpPort'] as num?)?.toInt() ?? 5684,
+      campusMode: map?['campusMode'] == true,
       tzOffsetSecs: (map?['tzOffsetSecs'] as num?)?.toInt() ?? 28800,
       versionName: (map?['versionName'] ?? '0.1.0').toString(),
       autoCheckUpdate: map?['autoCheckUpdate'] != false,
@@ -110,6 +119,17 @@ class NativeBridge {
   static Future<String> resetSaveDirectory() async {
     final res = await _channel.invokeMethod<String>('resetSaveDirectory');
     return res ?? 'Download/hAshare';
+  }
+
+  static Future<void> setCampusMode(bool enabled) async {
+    await _channel.invokeMethod('setCampusMode', {'enabled': enabled});
+  }
+
+  static Future<void> savePorts(int tcpPort, int udpPort) async {
+    await _channel.invokeMethod('savePorts', {
+      'tcpPort': tcpPort,
+      'udpPort': udpPort,
+    });
   }
 
   static Future<void> saveDeviceName(String name) async {

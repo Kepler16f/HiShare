@@ -104,7 +104,54 @@ pub fn nics() -> Vec<Nic> {
         .unwrap_or_default()
 }
 
-static CAMPUS_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static CAMPUS_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WIFI_SSID: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub fn remember_wifi_ssid(ssid: &str) {
+    let trimmed = ssid.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("<unknown ssid>")
+    {
+        return;
+    }
+    if let Ok(mut slot) = WIFI_SSID.lock() {
+        if *slot != trimmed {
+            *slot = trimmed.to_string();
+            let path = crate::store::home().join("wifi_ssid.txt");
+            let _ = std::fs::write(path, trimmed);
+        }
+    }
+}
+
+pub fn wifi_ssid() -> String {
+    if let Ok(mut slot) = WIFI_SSID.lock() {
+        if slot.is_empty() {
+            let path = crate::store::home().join("wifi_ssid.txt");
+            if let Ok(saved) = std::fs::read_to_string(path) {
+                let t = saved.trim();
+                if !t.is_empty() {
+                    *slot = t.to_string();
+                }
+            }
+        }
+        return slot.clone();
+    }
+    String::new()
+}
+
+pub fn is_cross_subnet(local: &str, peer_ip: &str) -> bool {
+    let (Ok(loc), Ok(peer)) = (local.parse::<Ipv4Addr>(), peer_ip.parse::<Ipv4Addr>()) else {
+        return false;
+    };
+    if loc.is_loopback() || peer.is_loopback() || loc.is_unspecified() {
+        return false;
+    }
+    let lo = loc.octets();
+    let po = peer.octets();
+    !(lo[0] == po[0] && lo[1] == po[1] && lo[2] == po[2])
+}
 
 pub fn set_campus_mode(on: bool) {
     CAMPUS_MODE.store(on, std::sync::atomic::Ordering::SeqCst);
@@ -119,6 +166,14 @@ pub fn is_private_lan(ip: Ipv4Addr) -> bool {
     ip.is_private() || (o[0] == 100 && (o[1] & 0xC0) == 64)
 }
 
+pub fn same_campus_class(local: Ipv4Addr, peer: Ipv4Addr) -> bool {
+    let a = local.octets();
+    let b = peer.octets();
+    // 10.0.0.0/8 campus networks (e.g. 10.194.x.x <-> 10.195.x.x) or 100.64.0.0/10 CGNAT
+    (a[0] == 10 && b[0] == 10)
+        || (a[0] == 100 && (a[1] & 0xC0) == 64 && b[0] == 100 && (b[1] & 0xC0) == 64)
+}
+
 pub fn lans() -> Vec<Nic> {
     nics()
 }
@@ -131,7 +186,69 @@ pub fn allows(ip: Ipv4Addr) -> bool {
     if list.iter().any(|nic| nic.contains(ip)) {
         return true;
     }
-    campus_mode() && !list.is_empty() && is_private_lan(ip)
+    if campus_mode() {
+        if list.iter().any(|nic| same_campus_class(nic.ip, ip)) {
+            return true;
+        }
+        return is_private_lan(ip);
+    }
+    list.is_empty() && is_private_lan(ip)
+}
+
+/// Pick the best real LAN IPv4 to advertise in protocol JSON payloads when talking to `peer_ip`.
+/// Avoids leaking VPN TUN/cellular addresses (e.g. 198.18.x.x / 172.19.x.x) across campus subnets.
+pub fn best_local_ipv4(peer_ip: &str, socket_local: Option<&str>) -> Option<String> {
+    let list = lans();
+    let sock_ip = socket_local
+        .and_then(|s| s.parse::<Ipv4Addr>().ok())
+        .filter(|ip| !ip.is_unspecified());
+    if let Some(sip) = sock_ip {
+        if sip.is_loopback() || list.iter().any(|n| n.ip == sip) {
+            return Some(sip.to_string());
+        }
+    }
+    if let Ok(peer) = peer_ip.parse::<Ipv4Addr>() {
+        if peer.is_loopback() {
+            return Some("127.0.0.1".to_string());
+        }
+        if let Some(nic) = list.iter().find(|n| n.contains(peer)) {
+            return Some(nic.ip.to_string());
+        }
+        if let Some(nic) = list.iter().find(|n| same_campus_class(n.ip, peer)) {
+            return Some(nic.ip.to_string());
+        }
+    }
+    if let Some(sip) = sock_ip {
+        if is_private_lan(sip) {
+            return Some(sip.to_string());
+        }
+    }
+    list.first()
+        .map(|n| n.ip.to_string())
+        .or_else(|| sock_ip.map(|ip| ip.to_string()))
+}
+
+/// HarmonyOS `IShare` application layer checks TLV 4 / TLV 5 / TLV 10 IPv4 strings against its own
+/// `wlan0` subnet mask and immediately aborts WLAN mode (falling back to unsupported Wi-Fi Direct)
+/// when two routable campus VLAN IPs (e.g. 10.194.x.x <-> 10.195.x.x) are in different subnets.
+/// When cross-subnet, synthesize a non-colliding host address inside `peer_ip`'s /26../24 block for
+/// TLV 4/5/10 while keeping the real routable IP for DSoftBus CH16/CH17 TCP data sockets.
+pub fn same_subnet_alias(local: &str, peer_ip: &str) -> String {
+    let (Ok(loc), Ok(peer)) = (local.parse::<Ipv4Addr>(), peer_ip.parse::<Ipv4Addr>()) else {
+        return local.to_string();
+    };
+    if loc.is_loopback() || peer.is_loopback() || loc.is_unspecified() {
+        return local.to_string();
+    }
+    let lo = loc.octets();
+    let po = peer.octets();
+    if lo[0] == po[0] && lo[1] == po[1] && lo[2] == po[2] {
+        return local.to_string();
+    }
+    let base = po[3] & 0xC0;
+    let off = po[3] & 0x3F;
+    let pick_off = if off != 10 { 10 } else { 11 };
+    Ipv4Addr::new(po[0], po[1], po[2], base + pick_off).to_string()
 }
 
 pub fn text() -> String {

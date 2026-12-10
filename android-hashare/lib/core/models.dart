@@ -175,11 +175,19 @@ class CoreEvent {
 class EngineSnapshot {
   final bool running;
   final int port;
+  final int udpPort;
+  final int udpBoundPort;
+  final bool udpFallback;
   final String deviceName;
   final String destDir;
   final bool autoAccept;
   final bool campusMode;
   final List<String> probeIps;
+  final List<String> probeSubnets;
+  final bool deepScanActive;
+  final String deepScanPrefix;
+  final int deepScanDone;
+  final int deepScanTotal;
   final List<String> localIps;
   final String identityShort;
   final List<PeerDevice> peers;
@@ -190,11 +198,19 @@ class EngineSnapshot {
   const EngineSnapshot({
     required this.running,
     required this.port,
+    required this.udpPort,
+    required this.udpBoundPort,
+    required this.udpFallback,
     required this.deviceName,
     required this.destDir,
     required this.autoAccept,
     required this.campusMode,
     required this.probeIps,
+    required this.probeSubnets,
+    required this.deepScanActive,
+    required this.deepScanPrefix,
+    required this.deepScanDone,
+    required this.deepScanTotal,
     required this.localIps,
     required this.identityShort,
     required this.peers,
@@ -206,11 +222,19 @@ class EngineSnapshot {
   factory EngineSnapshot.empty() => const EngineSnapshot(
         running: false,
         port: 5684,
+        udpPort: 5684,
+        udpBoundPort: 5684,
+        udpFallback: false,
         deviceName: 'hAshare',
         destDir: '',
         autoAccept: false,
-        campusMode: true,
+        campusMode: false,
         probeIps: [],
+        probeSubnets: [],
+        deepScanActive: false,
+        deepScanPrefix: '',
+        deepScanDone: 0,
+        deepScanTotal: 0,
         localIps: [],
         identityShort: '',
         peers: [],
@@ -225,6 +249,7 @@ class EngineSnapshot {
     final rawEvents = (j['events'] as List?) ?? const [];
     final rawIps = (j['local_ips'] as List?) ?? const [];
     final rawProbeIps = (j['probe_ips'] as List?) ?? const [];
+    final rawProbeSubnets = (j['probe_subnets'] as List?) ?? const [];
     final confirmMap = j['pending_confirm'];
 
     final peers = rawPeers
@@ -233,17 +258,27 @@ class EngineSnapshot {
         .toList()
       ..sort((a, b) {
         if (a.online != b.online) return a.online ? -1 : 1;
-        return a.seenSecsAgo.compareTo(b.seenSecsAgo);
+        final nameCmp = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+        if (nameCmp != 0) return nameCmp;
+        return a.host.compareTo(b.host);
       });
 
     return EngineSnapshot(
       running: j['running'] == true,
       port: (j['port'] as num?)?.toInt() ?? 5684,
+      udpPort: (j['udp_port'] as num?)?.toInt() ?? 5684,
+      udpBoundPort: (j['udp_bound_port'] as num?)?.toInt() ?? 0,
+      udpFallback: j['udp_fallback'] == true,
       deviceName: (j['device_name'] ?? 'hAshare').toString(),
       destDir: (j['dest_dir'] ?? '').toString(),
       autoAccept: j['auto_accept'] == true,
       campusMode: j['campus_mode'] != false,
       probeIps: rawProbeIps.map((e) => e.toString()).toList(),
+      probeSubnets: rawProbeSubnets.map((e) => e.toString()).toList(),
+      deepScanActive: j['deep_scan_active'] == true,
+      deepScanPrefix: (j['deep_scan_prefix'] ?? '').toString(),
+      deepScanDone: (j['deep_scan_done'] as num?)?.toInt() ?? 0,
+      deepScanTotal: (j['deep_scan_total'] as num?)?.toInt() ?? 0,
       localIps: rawIps.map((e) => e.toString()).toList(),
       identityShort: (j['identity_short'] ?? '').toString(),
       peers: peers,

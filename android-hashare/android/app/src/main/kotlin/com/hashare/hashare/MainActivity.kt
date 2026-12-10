@@ -47,6 +47,9 @@ class MainActivity : FlutterActivity() {
         private const val KEY_CUSTOM_DEVICE_NAME = "custom_device_name"
         private const val KEY_CUSTOM_SAVE_TREE_URI = "custom_save_tree_uri"
         private const val KEY_CUSTOM_SAVE_LABEL = "custom_save_label"
+        private const val KEY_TCP_PORT = "tcp_port"
+        private const val KEY_UDP_PORT = "udp_port"
+        private const val KEY_CAMPUS_MODE = "campus_cross_subnet_enabled"
         private const val REQ_PICK_FILES = 9101
         private const val REQ_NOTIF_PERM = 9102
         private const val REQ_PICK_SAVE_DIR = 9103
@@ -140,6 +143,9 @@ class MainActivity : FlutterActivity() {
                     val autoCheckUpdate = prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, true)
                     val customSaveLabel = prefs.getString(KEY_CUSTOM_SAVE_LABEL, null)
                     val hasCustomSaveDir = !prefs.getString(KEY_CUSTOM_SAVE_TREE_URI, null).isNullOrBlank()
+                    val tcpPort = prefs.getInt(KEY_TCP_PORT, 5684)
+                    val udpPort = prefs.getInt(KEY_UDP_PORT, 5684)
+                    val campusMode = prefs.getBoolean(KEY_CAMPUS_MODE, false)
                     val tzOffsetSecs = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000L
                     val pkgInfo = runCatching {
                         packageManager.getPackageInfo(packageName, 0)
@@ -151,11 +157,32 @@ class MainActivity : FlutterActivity() {
                             "recvDir" to recvDir.absolutePath,
                             "publicDirLabel" to (if (hasCustomSaveDir && !customSaveLabel.isNullOrBlank()) customSaveLabel else "Download/hAshare"),
                             "hasCustomSaveDir" to hasCustomSaveDir,
+                            "tcpPort" to tcpPort,
+                            "udpPort" to udpPort,
+                            "campusMode" to campusMode,
                             "tzOffsetSecs" to tzOffsetSecs,
-                            "versionName" to (pkgInfo?.versionName ?: "0.1.0"),
+                            "versionName" to (pkgInfo?.versionName ?: "0.1.1"),
                             "autoCheckUpdate" to autoCheckUpdate
                         )
                     )
+                }
+
+                "setCampusMode" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit().putBoolean(KEY_CAMPUS_MODE, enabled).apply()
+                    result.success(true)
+                }
+
+                "savePorts" -> {
+                    val tcpPort = (call.argument<Int>("tcpPort") ?: 5684).coerceIn(1024, 65535)
+                    val udpPort = (call.argument<Int>("udpPort") ?: 5684).coerceIn(1024, 65535)
+                    getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                        .putInt(KEY_TCP_PORT, tcpPort)
+                        .putInt(KEY_UDP_PORT, udpPort)
+                        .apply()
+                    result.success(true)
                 }
 
                 "pickSaveDirectory" -> {

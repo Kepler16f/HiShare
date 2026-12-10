@@ -197,6 +197,9 @@ pub fn collect(paths: &[PathBuf]) -> Result<Collected> {
 }
 
 fn local_ipv4(peer: &str) -> Result<String> {
+    if let Some(lan) = crate::net::best_local_ipv4(peer, None) {
+        return Ok(lan);
+    }
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| Error::Io(e.to_string()))?;
     socket
         .connect((peer, 9))
@@ -206,8 +209,22 @@ fn local_ipv4(peer: &str) -> Result<String> {
 }
 
 fn reserve_port(local: &str) -> Result<(u16, std::net::TcpListener)> {
-    let listener =
-        std::net::TcpListener::bind((local, 0)).map_err(|e| Error::Io(e.to_string()))?;
+    let base = crate::ffi::active_listen_port();
+    let mut bound_listener: Option<std::net::TcpListener> = None;
+    if base >= 1024 && base <= 65500 {
+        for offset in 17u16..=28u16 {
+            if let Ok(l) = std::net::TcpListener::bind(("0.0.0.0", base + offset)) {
+                bound_listener = Some(l);
+                break;
+            }
+        }
+    }
+    let listener = match bound_listener {
+        Some(l) => l,
+        None => std::net::TcpListener::bind(("0.0.0.0", 0))
+            .or_else(|_| std::net::TcpListener::bind((local, 0)))
+            .map_err(|e| Error::Io(e.to_string()))?,
+    };
     listener
         .set_nonblocking(true)
         .map_err(|e| Error::Io(e.to_string()))?;

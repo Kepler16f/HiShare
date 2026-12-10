@@ -71,9 +71,8 @@ pub(crate) fn dump_tlvs(prefix: &str, data: &[u8], depth: usize) {
 }
 
 pub(super) fn idle_limit() -> Duration {
-
-    let secs: u64 = crate::env::num("HISHARE_IDLE_SECS", 8);
-    Duration::from_secs(if secs >= 5 { secs } else { 8 })
+    let secs: u64 = crate::env::num("HISHARE_IDLE_SECS", 15);
+    Duration::from_secs(if secs >= 5 { secs } else { 15 })
 }
 
 pub(super) fn send_progress_frame(
@@ -170,12 +169,15 @@ pub(super) fn build_meta_info_json(display_name: &str, device_hash: &[u8]) -> St
     )
 }
 
-pub(super) fn build_tag5_reply(local_ip: &str) -> Result<Vec<u8>> {
+pub(super) fn build_tag5_reply(local_ip: &str, peer_ssid: Option<&str>) -> Result<Vec<u8>> {
     let mut fields = Vec::new();
     fields.extend(tlv_encode(1, b"")?);
     fields.extend(tlv_encode(2, b"")?);
-    fields.extend(tlv_encode(3, b"true")?);
-
+    if let Some(ssid) = peer_ssid.filter(|s| !s.is_empty()) {
+        fields.extend(tlv_encode(3, ssid.as_bytes())?);
+    } else {
+        fields.extend(tlv_encode(3, b"true")?);
+    }
     if !local_ip.is_empty() {
         fields.extend(tlv_encode(4, local_ip.as_bytes())?);
     }

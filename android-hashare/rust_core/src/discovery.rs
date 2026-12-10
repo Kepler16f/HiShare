@@ -231,9 +231,13 @@ pub fn parse_discovery_beacon(
     if lans.iter().any(|nic| nic.ip == src) {
         return Err(Error::Protocol("本机自己的广播".into()));
     }
-    if !lans.iter().any(|nic| nic.contains(src))
-        && !(crate::net::campus_mode() && crate::net::is_private_lan(src))
-    {
+    let in_local_lan = lans.iter().any(|nic| nic.contains(src));
+    let in_campus_lan = crate::net::campus_mode()
+        && (lans
+            .iter()
+            .any(|nic| crate::net::same_campus_class(nic.ip, src))
+            || crate::net::is_private_lan(src));
+    if !in_local_lan && !in_campus_lan {
         return Err(Error::Protocol("源地址不在本网段".into()));
     }
     if data.len() < 4 || data[0] >> 6 != 1 || (data[0] & 0x0F) > 8 {
@@ -328,28 +332,154 @@ fn unicast_target(target: &str) -> Result<Ipv4Addr> {
 
 pub struct DiscoverySocket {
     socket: UdpSocket,
+    pub target_port: u16,
+    pub bound_port: u16,
+    pub shared_fallback: bool,
+}
+
+#[cfg(unix)]
+fn bind_udp_reusable(ip: Ipv4Addr, port: u16, reuse_port: bool) -> std::io::Result<UdpSocket> {
+    use std::os::unix::io::FromRawFd;
+
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let on: libc::c_int = 1;
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            &on as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        if reuse_port {
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEPORT,
+                &on as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        let buf_sz: libc::c_int = 512 * 1024;
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &buf_sz as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            &buf_sz as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+
+        let mut addr: libc::sockaddr_in = std::mem::zeroed();
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_port = port.to_be();
+        addr.sin_addr = libc::in_addr {
+            s_addr: u32::from_ne_bytes(ip.octets()),
+        };
+
+        let rc = libc::bind(
+            fd,
+            &addr as *const libc::sockaddr_in as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        );
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        Ok(UdpSocket::from_raw_fd(fd))
+    }
 }
 
 impl DiscoverySocket {
     pub fn bind() -> Result<Self> {
-        let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), PORT))
-            .map_err(|e| Error::Io(format!("绑定 0.0.0.0:{PORT} 失败: {e}")))?;
+        Self::bind_on(PORT)
+    }
+
+    pub fn bind_on(discovery_port: u16) -> Result<Self> {
+        let target_port = if discovery_port == 0 { PORT } else { discovery_port };
+        let mut shared_fallback = false;
+
+        #[cfg(unix)]
+        let socket = {
+            let primary = bind_udp_reusable(Ipv4Addr::UNSPECIFIED, target_port, true)
+                .or_else(|_| bind_udp_reusable(Ipv4Addr::UNSPECIFIED, target_port, false));
+
+            match primary {
+                Ok(s) => s,
+                Err(_) => {
+                    // Try binding the specific LAN IP on target_port (can coexist with system wildcard/multicast listeners)
+                    let nic_bound = crate::net::lans()
+                        .into_iter()
+                        .find_map(|nic| bind_udp_reusable(nic.ip, target_port, true).ok());
+                    if let Some(s) = nic_bound {
+                        s
+                    } else {
+                        // System daemon (e.g. Honor MagicOS HonorShare / MagicRing) exclusively holds target_port.
+                        // Fall back to an ephemeral UDP port so active broadcast/unicast discovery STILL works!
+                        shared_fallback = true;
+                        bind_udp_reusable(Ipv4Addr::UNSPECIFIED, 0, false).map_err(|e| {
+                            Error::Io(format!("绑定兼容发现端口失败: {e}"))
+                        })?
+                    }
+                }
+            }
+        };
+
+        #[cfg(not(unix))]
+        let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), target_port))
+            .or_else(|_| {
+                shared_fallback = true;
+                UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+            })
+            .map_err(|e| Error::Io(format!("绑定 0.0.0.0:{target_port} 失败: {e}")))?;
+
+        let bound_port = socket.local_addr().map(|a| a.port()).unwrap_or(target_port);
         socket
             .set_broadcast(true)
             .map_err(|e| Error::Io(format!("开启广播失败: {e}")))?;
         socket
-            .set_read_timeout(Some(Duration::from_millis(400)))
+            .set_read_timeout(Some(Duration::from_millis(120)))
             .map_err(|e| Error::Io(e.to_string()))?;
-        let _ = socket.join_multicast_v4(&MULTICAST, &Ipv4Addr::UNSPECIFIED);
-        Ok(Self { socket })
+        if !shared_fallback {
+            let _ = socket.join_multicast_v4(&MULTICAST, &Ipv4Addr::UNSPECIFIED);
+        }
+        Ok(Self {
+            socket,
+            target_port,
+            bound_port,
+            shared_fallback,
+        })
     }
 
     pub fn send(&self, dst: Ipv4Addr, data: &[u8]) -> Result<()> {
         self.socket
-            .send_to(data, SocketAddr::new(IpAddr::V4(dst), PORT))
+            .send_to(data, SocketAddr::new(IpAddr::V4(dst), self.target_port))
             .map_err(|e| Error::Io(format!("发送到 {dst} 失败: {e}")))?;
         crate::trace::discovery_tx(&dst.to_string(), data);
         Ok(())
+    }
+
+    pub fn try_clone(&self) -> Result<Self> {
+        let socket = self
+            .socket
+            .try_clone()
+            .map_err(|e| Error::Io(format!("克隆发现套接字失败: {e}")))?;
+        Ok(Self {
+            socket,
+            target_port: self.target_port,
+            bound_port: self.bound_port,
+            shared_fallback: self.shared_fallback,
+        })
     }
 
     pub fn transmit(&self, target: &str, data: &[u8]) -> Result<()> {
@@ -366,6 +496,36 @@ impl DiscoverySocket {
             }
             Err(_) => None,
         }
+    }
+
+    pub fn recv_batch(&self, max: usize) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        let Some(first) = self.recv() else {
+            return out;
+        };
+        out.push(first);
+        if max <= 1 {
+            return out;
+        }
+        if self.socket.set_nonblocking(true).is_ok() {
+            while out.len() < max {
+                let mut buf = vec![0u8; 8192];
+                match self.socket.recv_from(&mut buf) {
+                    Ok((n, addr)) => {
+                        buf.truncate(n);
+                        let host = addr.ip().to_string();
+                        crate::trace::discovery_rx_raw(&host, &buf);
+                        out.push((host, buf));
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = self.socket.set_nonblocking(false);
+            let _ = self
+                .socket
+                .set_read_timeout(Some(Duration::from_millis(120)));
+        }
+        out
     }
 }
 

@@ -154,10 +154,54 @@ fn bump() {
     REVISION.fetch_add(1, Ordering::SeqCst);
 }
 
-pub const ONLINE_WINDOW: Duration = Duration::from_secs(15);
-const ONLINE_WINDOW_FLOOR: Duration = Duration::from_secs(4);
+pub const ONLINE_WINDOW: Duration = Duration::from_secs(30);
+const ONLINE_WINDOW_FLOOR: Duration = Duration::from_secs(15);
 const RHYTHM_MEMORY: Duration = Duration::from_secs(60);
 const GAP_WEIGHT: u32 = 3;
+
+static BUSY_HOSTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn is_host_busy(host: &str) -> bool {
+    BUSY_HOSTS
+        .lock()
+        .map(|list| list.iter().any(|h| h == host))
+        .unwrap_or(false)
+}
+
+pub fn touch_host(host: &str) {
+    if let Ok(mut list) = PEERS.lock() {
+        if let Some(slot) = list.iter_mut().find(|p| p.host == host) {
+            slot.seen = Instant::now();
+        }
+    }
+}
+
+pub struct BusyHostGuard(String);
+
+impl BusyHostGuard {
+    pub fn new(host: &str) -> Self {
+        if !host.is_empty() {
+            if let Ok(mut list) = BUSY_HOSTS.lock() {
+                list.push(host.to_string());
+            }
+            touch_host(host);
+        }
+        Self(host.to_string())
+    }
+}
+
+impl Drop for BusyHostGuard {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            if let Ok(mut list) = BUSY_HOSTS.lock() {
+                if let Some(pos) = list.iter().position(|h| *h == self.0) {
+                    list.remove(pos);
+                }
+            }
+            touch_host(&self.0);
+        }
+    }
+}
 
 pub fn offline_after(peer: &PeerInfo) -> Duration {
     if peer.gap.is_zero() {
@@ -177,6 +221,9 @@ fn next_gap(previous: Duration, observed: Duration) -> Duration {
 }
 
 pub fn online(peer: &PeerInfo) -> bool {
+    if is_host_busy(&peer.host) {
+        return true;
+    }
     peer.seen.elapsed() <= offline_after(peer) && peer.accepts
 }
 
@@ -251,7 +298,7 @@ pub fn upsert(id: &str, name: &str, host: &str, port: u16, kind: &str, accepts: 
             slot.kind.push_str(kind);
             changed = true;
         }
-        if slot.accepts != accepts {
+        if slot.accepts != accepts && !(is_host_busy(host) && !accepts) {
             slot.accepts = accepts;
             changed = true;
         }
@@ -532,6 +579,44 @@ pub fn name_for_host(host: &str) -> Option<String> {
     list.iter()
         .find(|p| p.host == ip || p.host == host)
         .map(|p| p.name.clone())
+}
+
+pub fn port_for_host(host: &str) -> Option<u16> {
+    let ip = host.split(':').next().unwrap_or(host);
+    let list = PEERS.lock().ok()?;
+    list.iter()
+        .find(|p| (p.host == ip || p.host == host) && p.port > 0)
+        .map(|p| p.port)
+}
+
+pub fn remove_host(host: &str) {
+    let mut removed = false;
+    if let Ok(mut list) = PEERS.lock() {
+        let before = list.len();
+        list.retain(|p| p.host != host);
+        removed = list.len() != before;
+    }
+    if removed {
+        bump();
+    }
+}
+
+pub fn remove_subnet24(sub: [u8; 3]) {
+    let mut removed = false;
+    if let Ok(mut list) = PEERS.lock() {
+        let before = list.len();
+        list.retain(|p| match p.host.parse::<std::net::Ipv4Addr>() {
+            Ok(ip) => {
+                let o = ip.octets();
+                !(o[0] == sub[0] && o[1] == sub[1] && o[2] == sub[2])
+            }
+            Err(_) => true,
+        });
+        removed = list.len() != before;
+    }
+    if removed {
+        bump();
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

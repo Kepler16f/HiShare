@@ -171,13 +171,14 @@ dependencies = [
 
 [[package]]
 name = "hashare_core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "aes-gcm",
  "base64",
  "generic-array",
  "hmac",
+ "libc",
  "rand",
  "rsa",
  "serde_json",

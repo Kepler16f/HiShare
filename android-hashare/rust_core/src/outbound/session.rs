@@ -37,12 +37,17 @@ pub(super) fn do_handshake(
 
     let identity = crate::identity_v2(&public_der)?;
     let node_id = crate::derive_node_identifier(&public_der)?;
-    let local = local_ipv4(peer_ip)?;
-
-    log(&format!("本机地址: {local}"));
 
     let mut channel = Channel::connect(peer_ip, peer_port, Duration::from_secs(8))?;
     channel.set_label("control");
+
+    let sock_local = channel.local_ip();
+    let local = match crate::net::best_local_ipv4(peer_ip, sock_local.as_deref()) {
+        Some(ip) => ip,
+        None => local_ipv4(peer_ip)?,
+    };
+
+    log(&format!("本机地址: {local}"));
 
     let opening = auth::opening_payload(&identity)?;
     channel.transmit(&opening)?;
@@ -178,6 +183,37 @@ pub(super) fn do_handshake(
     })
 }
 
+fn connect_data_channel(
+    advertised_ip: &str,
+    peer_ip: &str,
+    port: u16,
+    label: &str,
+    log: &dyn Fn(&str),
+) -> Result<Channel> {
+    if port == 0 {
+        return Err(Error::Protocol(format!("{label} 通道应答端口为 0")));
+    }
+    let adv_usable = is_private_ipv4(advertised_ip) && advertised_ip != "0.0.0.0";
+    if adv_usable && advertised_ip == peer_ip {
+        return Channel::connect(advertised_ip, port, Duration::from_secs(8));
+    }
+    if adv_usable {
+        match Channel::connect(advertised_ip, port, Duration::from_secs(3)) {
+            Ok(ch) => return Ok(ch),
+            Err(first_err) => {
+                log(&format!(
+                    "[{label}] 直连对端声明地址 {advertised_ip}:{port} 失败（{first_err}），回退到控制通道地址 {peer_ip}:{port}"
+                ));
+                return Channel::connect(peer_ip, port, Duration::from_secs(8));
+            }
+        }
+    }
+    log(&format!(
+        "[{label}] 对端声明地址 {advertised_ip:?} 不可跨段直连，改用控制通道地址 {peer_ip}:{port}"
+    ));
+    Channel::connect(peer_ip, port, Duration::from_secs(8))
+}
+
 fn send_encrypted(
     ch: &mut Channel,
     dh: &[u8],
@@ -232,6 +268,17 @@ pub(super) fn send_once(
 
         do_handshake(peer_ip, peer_port, log)?
     };
+    let cross_campus = crate::net::campus_mode() && crate::net::is_cross_subnet(&local, peer_ip);
+    let net_local = if cross_campus {
+        crate::net::same_subnet_alias(&local, peer_ip)
+    } else {
+        local.clone()
+    };
+    let known_ssid = if cross_campus {
+        crate::net::wifi_ssid()
+    } else {
+        String::new()
+    };
 
     let offer = build_offer(&names, total, display_name, None, peer.is_apple(), top_dirs)?;
     channel.transmit(&transfer::seal_encrypted_frame(&device_hash, &key, &offer, 5)?)?;
@@ -269,29 +316,60 @@ pub(super) fn send_once(
     let mut meta_sent = false;
     let mut preview_sent_early = false;
     let mut code3_sent = false;
+    let mut code3_port: u16 = 0;
+    let mut ch16_retried_alias = false;
+    let mut ch17_retried_alias = false;
     let mut file_request_sent = false;
     let mut byte_channel: Option<Channel> = None;
     let mut byte_key: Option<[u8; 32]> = None;
     let mut file_key: Option<[u8; 32]> = None;
+    let mut confirm_at: Option<Instant> = None;
+    let mut rx_diag: Vec<String> = Vec::new();
 
     let deadline = Instant::now() + Duration::from_secs(120);
 
     while Instant::now() < deadline {
+        if let Some(t_confirm) = confirm_at {
+            if t_confirm.elapsed() >= Duration::from_secs(15) {
+                let diag = if rx_diag.is_empty() {
+                    "无后续包".to_string()
+                } else {
+                    rx_diag.join(" → ")
+                };
+                return Err(Error::Protocol(if !code3_sent {
+                    format!("对方已接受，但跨网段元数据协商超时（对端回包: {diag}）")
+                } else if !file_request_sent {
+                    format!("跨网段预览通道协商超时（对端回包: {diag}）")
+                } else {
+                    format!("跨网段文件通道协商超时（对端回包: {diag}）")
+                }));
+            }
+        }
 
         let wire_frame = match channel.try_read_frame(Duration::from_millis(200)) {
             Ok(Some(f)) => f,
             Ok(None) => {
                 if cancel.load(Ordering::Relaxed) {
-
                     send_sender_cancel(&mut channel, &device_hash, &key, &mut sequence);
-
                     std::thread::sleep(CANCEL_WAIT);
                     crate::trace::note("control", "尚未开始传输时取消：已发 senderCancel，关闭控制通道");
                     return Err(Error::Protocol("已取消发送（对方尚未接收）".into()));
                 }
+                if channel.close_reason() == "eof" {
+                    let diag = if rx_diag.is_empty() {
+                        "无后续包".to_string()
+                    } else {
+                        rx_diag.join(" → ")
+                    };
+                    return Err(Error::Protocol(if !exchange_sent {
+                        "对方关闭了连接（可能拒绝或忙）".into()
+                    } else {
+                        format!("对方在建立跨网段数据通道时断开了连接（对端回包: {diag}）")
+                    }));
+                }
                 continue;
             }
-            Err(_) => continue,
+            Err(e) => return Err(e),
         };
         let module = crate::u32_at(&wire_frame, 4).ok_or(Error::Truncated)?;
 
@@ -310,20 +388,26 @@ pub(super) fn send_once(
                                 }
                                 b"user_confirm" => {
                                     log("对方已接受，正在建立数据通道");
+                                    if rx_diag.len() < 12 {
+                                        rx_diag.push("confirm".into());
+                                    }
+                                    if confirm_at.is_none() {
+                                        confirm_at = Some(Instant::now());
+                                    }
 
                                     if !exchange_sent {
                                         send_encrypted(
                                             &mut channel,
                                             &device_hash,
                                             &key,
-                                            net_info_offer(&local)?,
+                                            net_info_offer(&net_local, &known_ssid)?,
                                             &mut sequence,
                                         )?;
                                         send_encrypted(
                                             &mut channel,
                                             &device_hash,
                                             &key,
-                                            logical_addr(&local)?,
+                                            logical_addr(&net_local)?,
                                             &mut sequence,
                                         )?;
                                         exchange_sent = true;
@@ -343,31 +427,127 @@ pub(super) fn send_once(
                                         log("已主动上报 META_INFO（iPad 后发，必须我们先）");
                                     }
                                 }
-                                _ => {}
+                                other => {
+                                    if rx_diag.len() < 12 {
+                                        rx_diag.push(format!(
+                                            "cmd:{}",
+                                            String::from_utf8_lossy(other).chars().take(20).collect::<String>()
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
 
                     4 => {
+                        let mut peer_ssid = String::new();
+                        let sub_info = transfer::tlv_list(&value)
+                            .map(|subs| {
+                                for (st, sv) in &subs {
+                                    if *st == 3 {
+                                        let s = String::from_utf8_lossy(sv).trim().to_string();
+                                        if !s.is_empty() {
+                                            crate::net::remember_wifi_ssid(&s);
+                                            peer_ssid = s;
+                                        }
+                                    }
+                                }
+                                subs.iter()
+                                    .map(|(st, sv)| {
+                                        let txt: String = String::from_utf8_lossy(sv)
+                                            .chars()
+                                            .take(20)
+                                            .map(|c| if c.is_control() { '?' } else { c })
+                                            .collect();
+                                        format!("{st}={txt}")
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            })
+                            .unwrap_or_default();
+                        if rx_diag.len() < 12 {
+                            rx_diag.push(format!("tag4({sub_info})"));
+                        }
+                        let _ = &peer_ssid;
                         send_encrypted(
                             &mut channel,
                             &device_hash,
                             &key,
-                            net_info_reply(&local)?,
+                            net_info_reply(&net_local, None)?,
                             &mut sequence,
                         )?;
                     }
 
+                    5 => {
+                        let sub_info = transfer::tlv_list(&value)
+                            .map(|subs| {
+                                for (st, sv) in &subs {
+                                    if *st == 3 {
+                                        let s = String::from_utf8_lossy(sv).trim().to_string();
+                                        crate::net::remember_wifi_ssid(&s);
+                                    }
+                                }
+                                subs.iter()
+                                    .map(|(st, sv)| {
+                                        let txt: String = String::from_utf8_lossy(sv)
+                                            .chars()
+                                            .take(20)
+                                            .map(|c| if c.is_control() { '?' } else { c })
+                                            .collect();
+                                        format!("{st}={txt}")
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            })
+                            .unwrap_or_default();
+                        if rx_diag.len() < 12 {
+                            rx_diag.push(format!("tag5({sub_info})"));
+                        }
+                    }
+
+                    9 => {
+                        let sub_info = transfer::tlv_list(&value)
+                            .map(|subs| {
+                                subs.iter()
+                                    .map(|(st, sv)| {
+                                        let txt: String = String::from_utf8_lossy(sv)
+                                            .chars()
+                                            .take(20)
+                                            .map(|c| if c.is_control() { '?' } else { c })
+                                            .collect();
+                                        format!("{st}={txt}")
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            })
+                            .unwrap_or_default();
+                        if rx_diag.len() < 12 {
+                            rx_diag.push(format!("tag9({sub_info})"));
+                        }
+                    }
+
                     10 => {
+                        if rx_diag.len() < 12 {
+                            let addr_txt = transfer::tlv_get(&value, 1)
+                                .ok()
+                                .flatten()
+                                .map(|b| String::from_utf8_lossy(&b).chars().take(24).collect::<String>())
+                                .unwrap_or_default();
+                            rx_diag.push(format!("tag10({addr_txt})"));
+                        }
                         send_encrypted(
                             &mut channel,
                             &device_hash,
                             &key,
-                            logical_addr(&local)?,
+                            logical_addr(&net_local)?,
                             &mut sequence,
                         )?;
                     }
-                    _ => {}
+                    other_tag => {
+                        if rx_diag.len() < 12 {
+                            rx_diag.push(format!("m9:t{other_tag}({}B)", value.len()));
+                        }
+                    }
                 }
             }
             continue;
@@ -375,10 +555,21 @@ pub(super) fn send_once(
 
         let (header, plain) = match transfer::parse_channel_frame(&wire_frame, &key) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(_) => match transfer::decode_channel_headerless(&wire_frame, &key) {
+                Ok(v) => v,
+                Err(_) => {
+                    if rx_diag.len() < 12 {
+                        rx_diag.push(format!("m{module}({}B)", wire_frame.len()));
+                    }
+                    continue;
+                }
+            },
         };
 
         if header.0 == PEER_META_FRAME {
+            if rx_diag.len() < 12 {
+                rx_diag.push("META".into());
+            }
 
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&plain) {
                 let name = v.get("DEVICE_NAME").and_then(|x| x.as_str()).unwrap_or("");
@@ -420,7 +611,11 @@ pub(super) fn send_once(
         }
 
         if header.0 == PEER_META_ACK_FRAME && !code3_sent {
+            if rx_diag.len() < 12 {
+                rx_diag.push("META_ACK".into());
+            }
             let (local_port, p2p_listener) = reserve_port(&local)?;
+            code3_port = local_port;
 
             std::thread::spawn(move || {
                 let deadline = Instant::now() + Duration::from_secs(180);
@@ -456,50 +651,108 @@ pub(super) fn send_once(
             plain.strip_suffix(&[0]).unwrap_or(&plain),
         ) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(_) => {
+                if rx_diag.len() < 12 {
+                    rx_diag.push(format!("ch({:#X},{},{})", header.0, header.1, header.3));
+                }
+                continue;
+            }
         };
 
         if header.0 == CHANNEL_BYTES && header.1 == 16 && header.3 == 1 {
             let ip = value["P2P_IP"].as_str().unwrap_or("").to_string();
             let port = value["P2P_PORT"].as_u64().unwrap_or(0) as u16;
-            if !is_private_ipv4(&ip) || port == 0 {
-                return Err(Error::Format);
+            if rx_diag.len() < 12 {
+                if let Some(ec) = value.get("ERR_CODE").and_then(|v| v.as_i64()) {
+                    rx_diag.push(format!("CH16({ip}:{port},err={ec})"));
+                } else {
+                    rx_diag.push(format!("CH16({ip}:{port})"));
+                }
             }
-            let mut chan = Channel::connect(&ip, port, Duration::from_secs(8))?;
-            chan.set_label("byte");
-            let mut bkey = [0u8; 32];
-            rand::rngs::OsRng.fill_bytes(&mut bkey);
-            chan.transmit(&byte_handshake(&key, &identity, &node_id, &bkey, peer)?)?;
-
-            let raw = chan.read_channel_frame(Duration::from_secs(8))?;
-            let wrapped = crate::frame_encode(21, 0, 0, &raw)?;
-            let (ack_header, ack_plain) = transfer::parse_channel_frame(&wrapped, &key)?;
-            let ack: serde_json::Value = serde_json::from_slice(
-                ack_plain.strip_suffix(&[0]).unwrap_or(&ack_plain),
-            )
-            .map_err(|_| Error::Format)?;
-
-            if ack_header.1 != 6 || (ack_header.3 != 0x95 && ack_header.3 != 0x91) || ack["CODE"] != 1 {
-                return Err(Error::Protocol(format!(
-                    "byte 通道握手被拒绝（flags=0x{:02X}）",
-                    ack_header.3
-                )));
+            if port == 0 && !ch16_retried_alias && net_local != local {
+                ch16_retried_alias = true;
+                if rx_diag.len() < 12 {
+                    rx_diag.push("CH16_retry".into());
+                }
+                let payload = format!(
+                    r#"{{"CODE":3,"P2P_IP":"{net_local}","P2P_PORT":{code3_port},"PROTOCOL_TYPE":4}}"#
+                );
+                let mut body = payload.into_bytes();
+                body.push(0);
+                channel.transmit(&transfer::seal_channel_frame(
+                    &key,
+                    (CHANNEL_BYTES, 16, rand_seq(), 0, 0),
+                    &body,
+                    sequence,
+                )?)?;
+                sequence += 1;
+                continue;
             }
-            if ack.get("ERR_CODE").is_some() {
-                return Err(Error::Protocol(format!("byte 通道返回错误: {ack}")));
-            }
-            log("预览通道已建立");
+            let byte_attempt = (|| -> Result<(Channel, [u8; 32])> {
+                let mut chan = connect_data_channel(&ip, peer_ip, port, "byte", log)?;
+                chan.set_label("byte");
+                let mut bkey = [0u8; 32];
+                rand::rngs::OsRng.fill_bytes(&mut bkey);
+                chan.transmit(&byte_handshake(&key, &identity, &node_id, &bkey, peer)?)?;
 
-            if is_tablet && !preview_sent_early {
-                let body = build_preview_payload(&files)?;
-                let inner = transfer::encrypted_envelope(&device_hash, &key, &body)?;
-                chan.transmit(&transfer::bytes_frame(&bkey, &inner, 0)?)?;
-                preview_sent_early = true;
-                log("预览已发送（CH17 之前）");
-            }
+                let wait_secs = if cross_campus { 4 } else { 8 };
+                let raw = chan.read_channel_frame(Duration::from_secs(wait_secs)).map_err(|e| {
+                    let diag = if rx_diag.is_empty() {
+                        "无".to_string()
+                    } else {
+                        rx_diag.join(" → ")
+                    };
+                    Error::Protocol(format!(
+                        "预览通道握手失败（{e}，ch16={ip}:{port}，对端回包: {diag}）"
+                    ))
+                })?;
+                let wrapped = crate::frame_encode(21, 0, 0, &raw)?;
+                let (ack_header, ack_plain) = transfer::parse_channel_frame(&wrapped, &key)?;
+                let ack: serde_json::Value = serde_json::from_slice(
+                    ack_plain.strip_suffix(&[0]).unwrap_or(&ack_plain),
+                )
+                .map_err(|_| Error::Format)?;
 
-            byte_channel = Some(chan);
-            byte_key = Some(bkey);
+                if ack_header.1 != 6 || (ack_header.3 != 0x95 && ack_header.3 != 0x91) || ack["CODE"] != 1 {
+                    return Err(Error::Protocol(format!(
+                        "byte 通道握手被拒绝（flags=0x{:02X}）",
+                        ack_header.3
+                    )));
+                }
+                if ack.get("ERR_CODE").is_some() {
+                    return Err(Error::Protocol(format!("byte 通道返回错误: {ack}")));
+                }
+                log("预览通道已建立");
+
+                if is_tablet && !preview_sent_early {
+                    let body = build_preview_payload(&files)?;
+                    let inner = transfer::encrypted_envelope(&device_hash, &key, &body)?;
+                    chan.transmit(&transfer::bytes_frame(&bkey, &inner, 0)?)?;
+                    preview_sent_early = true;
+                    log("预览已发送（CH17 之前）");
+                }
+                Ok((chan, bkey))
+            })();
+
+            match byte_attempt {
+                Ok((chan, bkey)) => {
+                    byte_channel = Some(chan);
+                    byte_key = Some(bkey);
+                }
+                Err(_e) if cross_campus => {
+                    // HarmonyOS TransTdc (`AuthGetIdByIp`) rejects cross-subnet `byte` socket when
+                    // `ActiveMetaNode` holds the same-subnet alias, whereas `CH17` (`CODE: 1538`
+                    // NStackX DFile) authenticates over the existing control channel (`authHandle`)!
+                    // Fall forward immediately to CH17 DFile transfer.
+                    if rx_diag.len() < 12 {
+                        rx_diag.push("byte_skip→CH17".into());
+                    }
+                    log("跨网段预览通道受限于对端子网校验，直接发起 DFile 文件通道");
+                    byte_channel = None;
+                    byte_key = None;
+                }
+                Err(e) => return Err(e),
+            }
 
             let mut fkey = [0u8; 32];
             rand::rngs::OsRng.fill_bytes(&mut fkey);
@@ -519,7 +772,25 @@ pub(super) fn send_once(
         if header.0 == CHANNEL_BYTES && header.1 == 17 && header.3 == 1 && file_request_sent {
             let ip = value["MY_IP"].as_str().unwrap_or("").to_string();
             let port = value["P2P_PORT"].as_u64().unwrap_or(0) as u16;
-            if !is_private_ipv4(&ip) || port == 0 {
+            if rx_diag.len() < 12 {
+                rx_diag.push(format!("CH17({ip}:{port})"));
+            }
+            if port == 0 && !ch17_retried_alias && net_local != local {
+                if let Some(fkey) = file_key {
+                    ch17_retried_alias = true;
+                    let payload =
+                        file_channel_request(&net_local, &identity, &node_id, &fkey, peer)?;
+                    channel.transmit(&transfer::seal_channel_frame(
+                        &key,
+                        (CHANNEL_BYTES, 17, rand_seq(), 0, 0),
+                        &payload,
+                        sequence,
+                    )?)?;
+                    sequence += 1;
+                    continue;
+                }
+            }
+            if port == 0 {
                 return Err(Error::Protocol(format!(
                     "file 通道应答不可用（MY_IP={ip:?} P2P_PORT={port} 原文={}）",
                     String::from_utf8_lossy(&plain)
@@ -527,7 +798,7 @@ pub(super) fn send_once(
             }
             let fkey = file_key.ok_or(Error::Format)?;
 
-            let mut chan = Channel::connect(&ip, port, Duration::from_secs(8))?;
+            let mut chan = connect_data_channel(&ip, peer_ip, port, "file", log)?;
             chan.set_label("file#1");
 
             let chunk = chunk_size();
@@ -592,8 +863,8 @@ pub(super) fn send_once(
             let dfile_key = fkey;
             let mut pool: Vec<(Channel, [u8; 32])> = vec![(chan, dfile_key)];
 
-            let mut bchan_slot = Some(byte_channel.take().ok_or(Error::Format)?);
-            let mut bkey_slot = Some(byte_key.ok_or(Error::Format)?);
+            let mut bchan_pair: Option<(Channel, [u8; 32])> = byte_channel.take().zip(byte_key);
+            let had_byte_channel = bchan_pair.is_some();
 
             let stop = Arc::new(AtomicBool::new(false));
             let peer_closed = Arc::new(AtomicBool::new(false));
@@ -603,7 +874,7 @@ pub(super) fn send_once(
                 channel,
                 key,
                 device_hash.clone(),
-                local.clone(),
+                net_local.clone(),
                 sequence,
                 cancel.clone(),
                 stop.clone(),
@@ -612,29 +883,28 @@ pub(super) fn send_once(
             );
 
             let result = (|| -> Result<u64> {
-                let mut bchan = bchan_slot.take().ok_or(Error::Format)?;
-                let bkey = bkey_slot.take().ok_or(Error::Format)?;
+                if let Some((mut bchan, bkey)) = bchan_pair.take() {
+                    let preview_wait = if is_tablet { 800 } else { 15_000 };
+                    send_preview(
+                        &mut bchan,
+                        &bkey,
+                        &key,
+                        &device_hash,
+                        &files,
+                        log,
+                        &cancel,
+                        &fb,
+                        !preview_sent_early,
+                        preview_wait,
+                        !is_tablet,
+                    )?;
+                    if cancelled(&cancel) {
+                        crate::trace::note("control", "预览阶段收到取消，停止发送");
+                        return Err(cancel_error(&cancel));
+                    }
 
-                let preview_wait = if is_tablet { 800 } else { 15_000 };
-                send_preview(
-                    &mut bchan,
-                    &bkey,
-                    &key,
-                    &device_hash,
-                    &files,
-                    log,
-                    &cancel,
-                    &fb,
-                    !preview_sent_early,
-                    preview_wait,
-                    !is_tablet,
-                )?;
-                if cancelled(&cancel) {
-                    crate::trace::note("control", "预览阶段收到取消，停止发送");
-                    return Err(cancel_error(&cancel));
+                    spawn_byte_watch(bchan, bkey, key, stop.clone(), fb.clone());
                 }
-
-                spawn_byte_watch(bchan, bkey, key, stop.clone(), fb.clone());
 
                 let (mut first, first_key) = pool.remove(0);
 
@@ -683,7 +953,7 @@ pub(super) fn send_once(
             let mut peer_at_100 = bits != u64::MAX && f64::from_bits(bits) >= 100.0;
             let wait_ms: u64 = if peer_at_100 {
                 0
-            } else if is_tablet {
+            } else if is_tablet || !had_byte_channel {
                 1500
             } else {
                 15_000
@@ -715,6 +985,15 @@ pub(super) fn send_once(
             return Ok(Report {
                 files: files.iter().map(|f| f.name.clone()).collect(),
                 bytes: written,
+            });
+        }
+
+        if rx_diag.len() < 12 {
+            let code_num = value.get("CODE").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let err_num = value.get("ERR_CODE").and_then(|v| v.as_i64());
+            rx_diag.push(match err_num {
+                Some(ec) => format!("ch({:#X},{},code={code_num},err={ec})", header.0, header.1),
+                None => format!("ch({:#X},{},code={code_num})", header.0, header.1),
             });
         }
     }

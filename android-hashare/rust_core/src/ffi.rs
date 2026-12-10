@@ -27,13 +27,27 @@ struct PendingConfirm {
 
 struct Engine {
     running: AtomicBool,
+    discovery_alive: AtomicBool,
+    tcp_alive: AtomicBool,
     port: AtomicU16,
+    udp_port: AtomicU16,
+    udp_bound_port: AtomicU16,
+    udp_fallback: AtomicBool,
     auto_accept: AtomicBool,
     sweep_requested: AtomicBool,
+    quick_sweep_active: AtomicBool,
+    deep_scan_active: AtomicBool,
+    deep_scan_cancel: AtomicBool,
+    deep_scan_done: AtomicU64,
+    deep_scan_total: AtomicU64,
+    deep_scan_prefix: Mutex<String>,
+    discovery_tx: Mutex<Option<discovery::DiscoverySocket>>,
     device_name: Mutex<String>,
     dest_dir: Mutex<PathBuf>,
     identity_short: Mutex<String>,
     probe_ips: Mutex<Vec<Ipv4Addr>>,
+    probe_subnets: Mutex<Vec<[u8; 3]>>,
+    dismissed_subnets: Mutex<Vec<[u8; 3]>>,
     pending_confirm: Mutex<Option<PendingConfirm>>,
     next_confirm_id: AtomicU64,
     events: Mutex<Vec<serde_json::Value>>,
@@ -44,17 +58,174 @@ impl Engine {
     fn new() -> Self {
         Self {
             running: AtomicBool::new(false),
+            discovery_alive: AtomicBool::new(false),
+            tcp_alive: AtomicBool::new(false),
             port: AtomicU16::new(discovery::PORT),
+            udp_port: AtomicU16::new(discovery::PORT),
+            udp_bound_port: AtomicU16::new(0),
+            udp_fallback: AtomicBool::new(false),
             auto_accept: AtomicBool::new(false),
             sweep_requested: AtomicBool::new(true),
+            quick_sweep_active: AtomicBool::new(false),
+            deep_scan_active: AtomicBool::new(false),
+            deep_scan_cancel: AtomicBool::new(false),
+            deep_scan_done: AtomicU64::new(0),
+            deep_scan_total: AtomicU64::new(0),
+            deep_scan_prefix: Mutex::new(String::new()),
+            discovery_tx: Mutex::new(None),
             device_name: Mutex::new("hAshare Android".to_string()),
             dest_dir: Mutex::new(PathBuf::from(".")),
             identity_short: Mutex::new(String::new()),
             probe_ips: Mutex::new(Vec::new()),
+            probe_subnets: Mutex::new(Vec::new()),
+            dismissed_subnets: Mutex::new(Vec::new()),
             pending_confirm: Mutex::new(None),
             next_confirm_id: AtomicU64::new(1),
             events: Mutex::new(Vec::new()),
             active_conns: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn probe_subnets_snapshot(&self) -> Vec<[u8; 3]> {
+        self.probe_subnets
+            .lock()
+            .map(|v| v.clone())
+            .unwrap_or_default()
+    }
+
+    fn save_probe_subnets(&self) {
+        let list: Vec<String> = self
+            .probe_subnets_snapshot()
+            .into_iter()
+            .map(|s| format!("{}.{}.{}", s[0], s[1], s[2]))
+            .collect();
+        let path = crate::store::path("probe_subnets.json");
+        if let Ok(text) = serde_json::to_string(&list) {
+            let _ = std::fs::write(path, text);
+        }
+    }
+
+    fn load_probe_subnets(&self) {
+        let path = crate::store::path("probe_subnets.json");
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(arr) = serde_json::from_str::<Vec<String>>(&text) else {
+            return;
+        };
+        let parsed: Vec<[u8; 3]> = arr
+            .into_iter()
+            .filter_map(|s| parse_subnet24(&s))
+            .take(16)
+            .collect();
+        if let Ok(mut guard) = self.probe_subnets.lock() {
+            *guard = parsed;
+        }
+    }
+
+    fn save_dismissed_subnets(&self) {
+        let list: Vec<String> = self
+            .dismissed_subnets
+            .lock()
+            .map(|v| v.iter().map(|s| format!("{}.{}.{}", s[0], s[1], s[2])).collect())
+            .unwrap_or_default();
+        let path = crate::store::path("dismissed_subnets.json");
+        if let Ok(text) = serde_json::to_string(&list) {
+            let _ = std::fs::write(path, text);
+        }
+    }
+
+    fn load_dismissed_subnets(&self) {
+        let path = crate::store::path("dismissed_subnets.json");
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(arr) = serde_json::from_str::<Vec<String>>(&text) else {
+            return;
+        };
+        let parsed: Vec<[u8; 3]> = arr
+            .into_iter()
+            .filter_map(|s| parse_subnet24(&s))
+            .take(64)
+            .collect();
+        if let Ok(mut guard) = self.dismissed_subnets.lock() {
+            *guard = parsed;
+        }
+    }
+
+    fn is_subnet_dismissed(&self, prefix: [u8; 3]) -> bool {
+        self.dismissed_subnets
+            .lock()
+            .map(|list| list.contains(&prefix))
+            .unwrap_or(false)
+    }
+
+    fn dismiss_subnet(&self, prefix: [u8; 3]) {
+        let mut changed = false;
+        if let Ok(mut list) = self.dismissed_subnets.lock() {
+            if !list.contains(&prefix) {
+                if list.len() >= 64 {
+                    list.remove(0);
+                }
+                list.push(prefix);
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_dismissed_subnets();
+        }
+    }
+
+    fn undismiss_subnet(&self, prefix: [u8; 3]) {
+        let mut changed = false;
+        if let Ok(mut list) = self.dismissed_subnets.lock() {
+            let before = list.len();
+            list.retain(|x| *x != prefix);
+            changed = list.len() != before;
+        }
+        if changed {
+            self.save_dismissed_subnets();
+        }
+    }
+
+    fn learn_subnet24(&self, ip: Ipv4Addr) {
+        if !crate::net::is_private_lan(ip) {
+            return;
+        }
+        let o = ip.octets();
+        let prefix = [o[0], o[1], o[2]];
+        // Never silently re-add a subnet the user explicitly deleted!
+        if self.is_subnet_dismissed(prefix) {
+            return;
+        }
+        // If the user explicitly probes this exact single IP, don't pollute probe_subnets with all 254 IPs.
+        if self
+            .probe_ips
+            .lock()
+            .map(|list| list.contains(&ip))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        // No need to persist the exact same /24 as primary local NIC
+        if crate::net::lans().iter().any(|n| {
+            let lo = n.ip.octets();
+            lo[0] == prefix[0] && lo[1] == prefix[1] && lo[2] == prefix[2]
+        }) {
+            return;
+        }
+        let mut added = false;
+        if let Ok(mut list) = self.probe_subnets.lock() {
+            if !list.contains(&prefix) {
+                if list.len() >= 16 {
+                    list.remove(0);
+                }
+                list.push(prefix);
+                added = true;
+            }
+        }
+        if added {
+            self.save_probe_subnets();
         }
     }
 
@@ -138,6 +309,38 @@ fn string_to_c(s: String) -> *mut c_char {
     }
 }
 
+fn parse_subnet24(raw: &str) -> Option<[u8; 3]> {
+    let clean = raw
+        .trim()
+        .trim_end_matches("/24")
+        .trim_end_matches(".*")
+        .trim_end_matches('.');
+    let parts: Vec<&str> = clean.split('.').collect();
+    if parts.len() == 3 || parts.len() == 4 {
+        let a = parts[0].parse::<u8>().ok()?;
+        let b = parts[1].parse::<u8>().ok()?;
+        let c = parts[2].parse::<u8>().ok()?;
+        return Some([a, b, c]);
+    }
+    None
+}
+
+fn parse_subnet16(raw: &str) -> Option<[u8; 2]> {
+    let clean = raw
+        .trim()
+        .trim_end_matches("/16")
+        .trim_end_matches(".*.*")
+        .trim_end_matches(".*")
+        .trim_end_matches('.');
+    let parts: Vec<&str> = clean.split('.').collect();
+    if parts.len() == 2 {
+        let a = parts[0].parse::<u8>().ok()?;
+        let b = parts[1].parse::<u8>().ok()?;
+        return Some([a, b]);
+    }
+    None
+}
+
 fn long_ago(secs: u64) -> Instant {
     Instant::now()
         .checked_sub(Duration::from_secs(secs))
@@ -171,8 +374,20 @@ enum ProbeState {
     Reset,
 }
 
+pub(crate) fn active_listen_port() -> u16 {
+    let p = engine().port.load(Ordering::SeqCst);
+    if p == 0 { discovery::PORT } else { p }
+}
+
 fn probe_stream(stream: &TcpStream, sink: &mut Vec<u8>) -> ProbeState {
+    struct RestoreBlocking<'a>(&'a TcpStream);
+    impl Drop for RestoreBlocking<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.set_nonblocking(false);
+        }
+    }
     let _ = stream.set_nonblocking(true);
+    let _restore = RestoreBlocking(stream);
     let mut reader = stream;
     let mut buf = [0u8; 8192];
     let mut state = ProbeState::Alive;
@@ -276,38 +491,76 @@ fn ask_confirm(
     (accepted, drained)
 }
 
-fn spawn_advertiser(identity: String) {
+fn spawn_advertiser(identity: String, udp_port: u16) {
+    engine().discovery_alive.store(true, Ordering::SeqCst);
     std::thread::Builder::new()
         .name("hashare-discovery".to_string())
         .spawn(move || {
+            struct AliveGuard;
+            impl Drop for AliveGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut slot) = engine().discovery_tx.lock() {
+                        *slot = None;
+                    }
+                    engine().discovery_alive.store(false, Ordering::SeqCst);
+                }
+            }
+            let _alive_guard = AliveGuard;
+
             let eng = engine();
-            let socket = match discovery::DiscoverySocket::bind() {
+            let socket = match discovery::DiscoverySocket::bind_on(udp_port) {
                 Ok(s) => s,
                 Err(e) => {
+                    eng.udp_bound_port.store(0, Ordering::SeqCst);
                     eng.push_event(serde_json::json!({
                         "kind": "info",
                         "title": "发现服务提示",
-                        "body": format!("绑定 UDP {} 失败：{e}", discovery::PORT),
+                        "body": format!("绑定发现端口失败：{e}"),
                         "timestamp_ms": crate::clock::now_millis(),
                     }));
                     return;
                 }
             };
 
+            if let Ok(cloned) = socket.try_clone() {
+                if let Ok(mut slot) = eng.discovery_tx.lock() {
+                    *slot = Some(cloned);
+                }
+            }
+
+            eng.udp_bound_port.store(socket.bound_port, Ordering::SeqCst);
+            eng.udp_fallback.store(socket.shared_fallback, Ordering::SeqCst);
+            if socket.shared_fallback {
+                eng.push_event(serde_json::json!({
+                    "kind": "info",
+                    "title": "已启用兼容发现模式",
+                    "body": format!(
+                        "UDP {} 被系统分享服务（如荣耀/华为分享）占用，已自动切换至兼容端口 {} 继续广播发现；若需完整发现可在系统关闭自带分享或在高级设置调整端口",
+                        socket.target_port, socket.bound_port
+                    ),
+                    "timestamp_ms": crate::clock::now_millis(),
+                }));
+            }
+
             let mut lans = crate::net::lans();
             let mut last_broadcast = long_ago(10);
             let mut last_answer: Vec<(String, Instant)> = Vec::new();
             let mut seen_hosts: Vec<String> = Vec::new();
             let mut last_query = long_ago(60);
+            let mut last_cross_keepalive = long_ago(10);
+            let mut fast_followup_at: Option<Instant> = None;
 
             while eng.running.load(Ordering::SeqCst) {
                 let port = eng.port.load(Ordering::SeqCst);
                 let name = eng.device_name();
 
-                if let Some((host, data)) = socket.recv() {
+                for (host, data) in socket.recv_batch(32) {
                     if let Ok(src) = host.parse::<Ipv4Addr>() {
+                        let o = src.octets();
+                        let src_sub = [o[0], o[1], o[2]];
                         let mine = lans.iter().any(|nic| nic.ip == src);
-                        if !mine && discovery::is_discovery_packet(&data) {
+                        let dismissed = crate::net::campus_mode() && eng.is_subnet_dismissed(src_sub);
+                        if !mine && !dismissed && discovery::is_discovery_packet(&data) {
                             if let Ok((peer, confirmable, message_id)) =
                                 discovery::parse_discovery_beacon(&data, &host, &lans)
                             {
@@ -326,6 +579,9 @@ fn spawn_advertiser(identity: String) {
                                         &peer.kind,
                                         peer.accepts,
                                     );
+                                    if crate::net::campus_mode() {
+                                        eng.learn_subnet24(src);
+                                    }
                                     if !seen_hosts.iter().any(|h| *h == peer.host) {
                                         if seen_hosts.len() >= 32 {
                                             seen_hosts.remove(0);
@@ -352,6 +608,11 @@ fn spawn_advertiser(identity: String) {
                                         if let Some(nic) = lans
                                             .iter()
                                             .find(|nic| nic.contains(src))
+                                            .or_else(|| {
+                                                lans.iter().find(|nic| {
+                                                    crate::net::same_campus_class(nic.ip, src)
+                                                })
+                                            })
                                             .or_else(|| lans.first())
                                         {
                                             let me = nic.ip.to_string();
@@ -369,72 +630,195 @@ fn spawn_advertiser(identity: String) {
 
                 let force = discovery::take_scan_request();
                 let do_sweep = eng.sweep_requested.swap(false, Ordering::SeqCst);
-                if force || do_sweep || last_broadcast.elapsed() >= Duration::from_millis(900) {
+                let followup_due = fast_followup_at
+                    .map(|t| Instant::now() >= t)
+                    .unwrap_or(false);
+                if followup_due {
+                    fast_followup_at = None;
+                }
+                if force || do_sweep {
+                    fast_followup_at = Some(Instant::now() + Duration::from_millis(180));
+                }
+
+                if force
+                    || do_sweep
+                    || followup_due
+                    || last_broadcast.elapsed() >= Duration::from_millis(900)
+                {
                     lans = crate::net::lans();
-                    let probe_targets = eng.probe_ips_snapshot();
+                    let campus = crate::net::campus_mode();
+                    let probe_targets = if campus {
+                        eng.probe_ips_snapshot()
+                    } else {
+                        Vec::new()
+                    };
+
+                    // 1. Send LAN broadcasts + HarmonyOS CoAP broadcast query IMMEDIATELY first
+                    // so same-subnet devices respond in <20ms without waiting behind any unicast sweep!
+                    let query_every = if seen_hosts.is_empty() {
+                        Duration::from_millis(1200)
+                    } else {
+                        Duration::from_secs(8)
+                    };
+                    let send_query_now =
+                        force || do_sweep || followup_due || last_query.elapsed() >= query_every;
 
                     for nic in &lans {
                         let be = nic.ip.to_string();
                         let beacon =
                             discovery::discovery_beacon(&be, port, &identity, &name, true);
                         let _ = socket.send(nic.broadcast, &beacon);
+                        let _ = socket.send(Ipv4Addr::BROADCAST, &beacon);
+                        let _ = socket.send(discovery::MULTICAST, &beacon);
 
-                        // Unicast probe saved/manual campus target IPs every cycle
                         for target_ip in &probe_targets {
                             if *target_ip != nic.ip {
                                 let _ = socket.send(*target_ip, &beacon);
                             }
                         }
-                    }
 
-                    // Campus Wi-Fi APs often drop L2 broadcast/multicast while allowing unicast.
-                    // On explicit refresh or startup, rapidly unicast-sweep the local /24 subnet.
-                    if (force || do_sweep) && crate::net::campus_mode() {
-                        if let Some(primary) = lans.first() {
-                            let oct = primary.ip.octets();
-                            let be = primary.ip.to_string();
-                            let beacon =
-                                discovery::discovery_beacon(&be, port, &identity, &name, true);
-                            let query = discovery::advertisement_query_harmony(
-                                &be, port, &identity, &name,
-                            );
-                            for host_octet in 1u8..=254u8 {
-                                if !eng.running.load(Ordering::SeqCst) {
-                                    break;
-                                }
-                                if host_octet == oct[3] {
-                                    continue;
-                                }
-                                let dst = Ipv4Addr::new(oct[0], oct[1], oct[2], host_octet);
-                                let _ = socket.send(dst, &beacon);
-                                let _ = socket.send(dst, &query);
-                                if host_octet % 24 == 0 {
-                                    std::thread::sleep(Duration::from_millis(2));
-                                }
-                            }
-                        }
-                    }
-
-                    let query_every = if seen_hosts.is_empty() {
-                        Duration::from_millis(1500)
-                    } else {
-                        Duration::from_secs(10)
-                    };
-                    if force || do_sweep || last_query.elapsed() >= query_every {
-                        for nic in &lans {
-                            let be = nic.ip.to_string();
+                        if send_query_now {
                             let query = discovery::advertisement_query_harmony(
                                 &be, port, &identity, &name,
                             );
                             let _ = socket.send(nic.broadcast, &query);
+                            let _ = socket.send(Ipv4Addr::BROADCAST, &query);
                             for target_ip in &probe_targets {
                                 if *target_ip != nic.ip {
                                     let _ = socket.send(*target_ip, &query);
                                 }
                             }
                         }
+                    }
+                    if send_query_now {
                         last_query = Instant::now();
                     }
+
+                    // 2. When campus mode is enabled, keep discovered cross-subnet peers warm
+                    if campus
+                        && (force
+                            || do_sweep
+                            || last_cross_keepalive.elapsed() >= Duration::from_secs(3))
+                    {
+                        if let Some(primary) = lans.first() {
+                            let be = primary.ip.to_string();
+                            let beacon =
+                                discovery::discovery_beacon(&be, port, &identity, &name, true);
+                            let query = discovery::advertisement_query_harmony(
+                                &be, port, &identity, &name,
+                            );
+                            for p in crate::peers::snapshot() {
+                                if p.seen.elapsed() > Duration::from_secs(120) {
+                                    continue;
+                                }
+                                let Ok(dst) = p.host.parse::<Ipv4Addr>() else {
+                                    continue;
+                                };
+                                let o = dst.octets();
+                                if eng.is_subnet_dismissed([o[0], o[1], o[2]]) {
+                                    continue;
+                                }
+                                if !lans.iter().any(|nic| nic.contains(dst))
+                                    && !probe_targets.contains(&dst)
+                                {
+                                    let _ = socket.send(dst, &beacon);
+                                    let _ = socket.send(dst, &query);
+                                }
+                            }
+                        }
+                        last_cross_keepalive = Instant::now();
+                    }
+
+                    // 3. When campus mode is enabled, run /24 unicast sweeps asynchronously on a
+                    // separate thread so we NEVER block `socket.recv_batch()` on the discovery loop!
+                    if campus && (force || do_sweep) {
+                        if let Some(primary) = lans.first().copied() {
+                            let oct = primary.ip.octets();
+                            let mut subnets: Vec<[u8; 3]> = Vec::new();
+                            let local_sub = [oct[0], oct[1], oct[2]];
+                            if !eng.is_subnet_dismissed(local_sub) {
+                                subnets.push(local_sub);
+                            }
+                            for learned in eng.probe_subnets_snapshot() {
+                                if !eng.is_subnet_dismissed(learned) && !subnets.contains(&learned) {
+                                    subnets.push(learned);
+                                }
+                            }
+                            if !subnets.is_empty()
+                                && !eng.quick_sweep_active.swap(true, Ordering::SeqCst)
+                            {
+                                if let Ok(tx_sock) = socket.try_clone() {
+                                    let id_clone = identity.clone();
+                                    let name_clone = name.clone();
+                                    let _ = std::thread::Builder::new()
+                                        .name("hashare-quick-sweep".to_string())
+                                        .spawn(move || {
+                                            struct QuickGuard;
+                                            impl Drop for QuickGuard {
+                                                fn drop(&mut self) {
+                                                    engine()
+                                                        .quick_sweep_active
+                                                        .store(false, Ordering::SeqCst);
+                                                }
+                                            }
+                                            let _g = QuickGuard;
+                                            let eng = engine();
+                                            let be = primary.ip.to_string();
+                                            let beacon = discovery::discovery_beacon(
+                                                &be,
+                                                port,
+                                                &id_clone,
+                                                &name_clone,
+                                                true,
+                                            );
+                                            let query = discovery::advertisement_query_harmony(
+                                                &be,
+                                                port,
+                                                &id_clone,
+                                                &name_clone,
+                                            );
+                                            for sub in subnets {
+                                                if !eng.running.load(Ordering::SeqCst)
+                                                    || !crate::net::campus_mode()
+                                                    || eng.is_subnet_dismissed(sub)
+                                                {
+                                                    continue;
+                                                }
+                                                for host_octet in 1u8..=254u8 {
+                                                    if !eng.running.load(Ordering::SeqCst)
+                                                        || !crate::net::campus_mode()
+                                                        || eng.is_subnet_dismissed(sub)
+                                                    {
+                                                        break;
+                                                    }
+                                                    if sub[0] == oct[0]
+                                                        && sub[1] == oct[1]
+                                                        && sub[2] == oct[2]
+                                                        && host_octet == oct[3]
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let dst = Ipv4Addr::new(
+                                                        sub[0],
+                                                        sub[1],
+                                                        sub[2],
+                                                        host_octet,
+                                                    );
+                                                    let _ = tx_sock.send(dst, &beacon);
+                                                    let _ = tx_sock.send(dst, &query);
+                                                    if host_octet % 32 == 0 {
+                                                        std::thread::sleep(Duration::from_millis(2));
+                                                    }
+                                                }
+                                            }
+                                        });
+                                } else {
+                                    eng.quick_sweep_active.store(false, Ordering::SeqCst);
+                                }
+                            }
+                        }
+                    }
+
                     last_broadcast = Instant::now();
                 }
             }
@@ -449,6 +833,7 @@ fn serve_one(
     name: &str,
 ) {
     let eng = engine();
+    let _busy_peer = crate::peers::BusyHostGuard::new(channel.peer());
     let mut session = match crate::receive::accept_connection(
         channel,
         private,
@@ -574,6 +959,8 @@ pub unsafe extern "C" fn hashare_init(
     eng.auto_accept
         .store(crate::config::auto_accept(), Ordering::SeqCst);
     eng.load_probe_ips();
+    eng.load_probe_subnets();
+    eng.load_dismissed_subnets();
 
     if let Ok(private) = transmit::load_or_create_identity(None) {
         if let Ok(der) = crate::crypto::public_der(&private) {
@@ -660,13 +1047,31 @@ pub extern "C" fn hashare_set_auto_accept(on: i32) -> i32 {
 }
 
 #[no_mangle]
+pub extern "C" fn hashare_set_udp_port(udp_port: u16) -> i32 {
+    let p = if udp_port == 0 { discovery::PORT } else { udp_port };
+    engine().udp_port.store(p, Ordering::SeqCst);
+    0
+}
+
+#[no_mangle]
 pub extern "C" fn hashare_start_service(port: u16) -> i32 {
     let eng = engine();
     if eng.running.swap(true, Ordering::SeqCst) {
         return 0;
     }
+
+    // Wait briefly for any previous worker threads to drop sockets before re-binding
+    let wait_deadline = Instant::now() + Duration::from_millis(800);
+    while (eng.discovery_alive.load(Ordering::SeqCst) || eng.tcp_alive.load(Ordering::SeqCst))
+        && Instant::now() < wait_deadline
+    {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
     let listen_port = if port == 0 { discovery::PORT } else { port };
+    let udp_port = eng.udp_port.load(Ordering::SeqCst);
     eng.port.store(listen_port, Ordering::SeqCst);
+    eng.sweep_requested.store(true, Ordering::SeqCst);
 
     let private = match transmit::load_or_create_identity(None) {
         Ok(k) => k,
@@ -681,30 +1086,56 @@ pub extern "C" fn hashare_start_service(port: u16) -> i32 {
         *slot = identity.clone();
     }
 
+    let mut tcp_fallback = false;
     let listener = match Listener::bind("0.0.0.0", listen_port) {
         Ok(l) => l,
-        Err(e) => {
-            eng.running.store(false, Ordering::SeqCst);
-            eng.push_event(serde_json::json!({
-                "kind": "info",
-                "title": "监听启动失败",
-                "body": format!("无法监听端口 {listen_port}：{e}"),
-                "timestamp_ms": crate::clock::now_millis(),
-            }));
-            return -2;
+        Err(_) => {
+            // Requested TCP port busy (e.g. system share daemon); auto-bind an OS free port
+            // because Huawei Share dynamically advertises the actual TCP port in serviceData!
+            tcp_fallback = true;
+            match Listener::bind("0.0.0.0", 0) {
+                Ok(l) => l,
+                Err(e) => {
+                    eng.running.store(false, Ordering::SeqCst);
+                    eng.push_event(serde_json::json!({
+                        "kind": "info",
+                        "title": "监听启动失败",
+                        "body": format!("无法监听端口 {listen_port}：{e}"),
+                        "timestamp_ms": crate::clock::now_millis(),
+                    }));
+                    return -2;
+                }
+            }
         }
     };
 
     eng.port.store(listener.port, Ordering::SeqCst);
-    spawn_advertiser(identity);
+    if tcp_fallback {
+        eng.push_event(serde_json::json!({
+            "kind": "info",
+            "title": "TCP 端口自动切换",
+            "body": format!("TCP {listen_port} 已被占用，已自动切换为空闲端口 {}（不影响鸿蒙/HiShare 互传）", listener.port),
+            "timestamp_ms": crate::clock::now_millis(),
+        }));
+    }
+    spawn_advertiser(identity, udp_port);
 
+    eng.tcp_alive.store(true, Ordering::SeqCst);
     std::thread::Builder::new()
         .name("hashare-tcp-accept".to_string())
         .spawn(move || {
+            struct TcpAliveGuard;
+            impl Drop for TcpAliveGuard {
+                fn drop(&mut self) {
+                    engine().tcp_alive.store(false, Ordering::SeqCst);
+                }
+            }
+            let _tcp_guard = TcpAliveGuard;
+
             let eng = engine();
             const MAX_CONCURRENT: usize = 16;
             while eng.running.load(Ordering::SeqCst) {
-                let mut channel = match listener.accept(Duration::from_millis(500)) {
+                let mut channel = match listener.accept(Duration::from_millis(350)) {
                     Ok(c) => c,
                     Err(_) => continue,
                 };
@@ -739,12 +1170,19 @@ pub extern "C" fn hashare_start_service(port: u16) -> i32 {
 #[no_mangle]
 pub extern "C" fn hashare_stop_service() -> i32 {
     let eng = engine();
+    eng.deep_scan_cancel.store(true, Ordering::SeqCst);
     eng.running.store(false, Ordering::SeqCst);
     if let Ok(mut slot) = eng.pending_confirm.lock() {
         if let Some(p) = slot.as_ref() {
             p.decision.store(0, Ordering::SeqCst);
         }
         *slot = None;
+    }
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while (eng.discovery_alive.load(Ordering::SeqCst) || eng.tcp_alive.load(Ordering::SeqCst))
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(25));
     }
     0
 }
@@ -771,21 +1209,40 @@ pub unsafe extern "C" fn hashare_probe_ip(ip: *const c_char) -> i32 {
     let Some(s) = cstr_to_string(ip) else {
         return -1;
     };
-    let Ok(addr) = s.trim().parse::<Ipv4Addr>() else {
-        return -2;
-    };
-    let eng = engine();
-    if let Ok(mut list) = eng.probe_ips.lock() {
-        if !list.contains(&addr) {
-            if list.len() >= 32 {
-                list.remove(0);
+    let trimmed = s.trim();
+    if let Ok(addr) = trimmed.parse::<Ipv4Addr>() {
+        let eng = engine();
+        let o = addr.octets();
+        eng.undismiss_subnet([o[0], o[1], o[2]]);
+        if let Ok(mut list) = eng.probe_ips.lock() {
+            if !list.contains(&addr) {
+                if list.len() >= 32 {
+                    list.remove(0);
+                }
+                list.push(addr);
             }
-            list.push(addr);
         }
+        eng.save_probe_ips();
+        discovery::request_scan();
+        return 0;
     }
-    eng.save_probe_ips();
-    discovery::request_scan();
-    0
+    if let Some(sub24) = parse_subnet24(trimmed) {
+        let eng = engine();
+        eng.undismiss_subnet(sub24);
+        if let Ok(mut list) = eng.probe_subnets.lock() {
+            if !list.contains(&sub24) {
+                if list.len() >= 16 {
+                    list.remove(0);
+                }
+                list.push(sub24);
+            }
+        }
+        eng.save_probe_subnets();
+        eng.sweep_requested.store(true, Ordering::SeqCst);
+        discovery::request_scan();
+        return 0;
+    }
+    -2
 }
 
 #[no_mangle]
@@ -801,6 +1258,234 @@ pub unsafe extern "C" fn hashare_remove_probe_ip(ip: *const c_char) -> i32 {
         list.retain(|x| *x != addr);
     }
     eng.save_probe_ips();
+    crate::peers::remove_host(&addr.to_string());
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hashare_remove_probe_subnet(prefix: *const c_char) -> i32 {
+    let Some(s) = cstr_to_string(prefix) else {
+        return -1;
+    };
+    let Some(sub24) = parse_subnet24(&s) else {
+        return -2;
+    };
+    let eng = engine();
+    if let Ok(mut list) = eng.probe_subnets.lock() {
+        list.retain(|x| *x != sub24);
+    }
+    eng.save_probe_subnets();
+    eng.dismiss_subnet(sub24);
+
+    // Also remove any single probe IPs inside the deleted /24 so it stops probing that subnet
+    let mut removed_ip = false;
+    if let Ok(mut ips) = eng.probe_ips.lock() {
+        let before = ips.len();
+        ips.retain(|ip| {
+            let o = ip.octets();
+            !(o[0] == sub24[0] && o[1] == sub24[1] && o[2] == sub24[2])
+        });
+        removed_ip = ips.len() != before;
+    }
+    if removed_ip {
+        eng.save_probe_ips();
+    }
+    crate::peers::remove_subnet24(sub24);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn hashare_stop_deep_scan() -> i32 {
+    engine().deep_scan_cancel.store(true, Ordering::SeqCst);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hashare_start_deep_scan(prefix: *const c_char) -> i32 {
+    let Some(raw) = cstr_to_string(prefix) else {
+        return -1;
+    };
+    let trimmed = raw.trim();
+    let eng = engine();
+    if !eng.running.load(Ordering::SeqCst) {
+        return -2;
+    }
+
+    // Parse "auto" (full paired /16 cross-subnet scan, e.g. 10.194 + 10.195), /16, or /24
+    let (label, subnets): (String, Vec<[u8; 3]>) = if trimmed.eq_ignore_ascii_case("auto") {
+        let Some(primary) = crate::net::lans().first().copied() else {
+            return -6;
+        };
+        let o = primary.ip.octets();
+        let a = o[0];
+        let b = o[1];
+        let seed_c = o[2];
+        let mut all = Vec::with_capacity(512);
+        if a == 10 || a == 172 || a == 100 {
+            let peer_b = if b % 2 == 0 {
+                b.saturating_add(1)
+            } else {
+                b.saturating_sub(1)
+            };
+            // Bidirectionally fan out from seed_c (ownsubnet first, then ±1, ±2...) across both /16s
+            let push_pair = |c: u8, list: &mut Vec<[u8; 3]>| {
+                if !list.contains(&[a, b, c]) {
+                    list.push([a, b, c]);
+                }
+                if peer_b != b && !list.contains(&[a, peer_b, c]) {
+                    list.push([a, peer_b, c]);
+                }
+            };
+            push_pair(seed_c, &mut all);
+            for delta in 1u16..=128u16 {
+                push_pair(seed_c.wrapping_add(delta as u8), &mut all);
+                push_pair(seed_c.wrapping_sub(delta as u8), &mut all);
+            }
+            let min_b = b.min(peer_b);
+            let max_b = b.max(peer_b);
+            let lbl = if min_b != max_b {
+                format!("{a}.{min_b} / {a}.{max_b} 全量")
+            } else {
+                format!("{a}.{b}.*.*")
+            };
+            (lbl, all)
+        } else {
+            // Typical home/hotspot 192.168.x.y: sweep local /24 + nearby /24s
+            all.push([a, b, seed_c]);
+            for d in 1u8..=4u8 {
+                if let Some(up) = seed_c.checked_add(d) {
+                    all.push([a, b, up]);
+                }
+                if let Some(dn) = seed_c.checked_sub(d) {
+                    all.push([a, b, dn]);
+                }
+            }
+            (format!("{a}.{b}.{seed_c}.* 周边"), all)
+        }
+    } else if let Some([a, b]) = parse_subnet16(trimmed) {
+        let mut all = Vec::with_capacity(256);
+        // Start from our own third octet (mirror subnet first!) then fan out cleanly
+        let seed_c = crate::net::lans()
+            .first()
+            .map(|n| n.ip.octets()[2])
+            .unwrap_or(0);
+        all.push([a, b, seed_c]);
+        for delta in 1u16..=128u16 {
+            let up = seed_c.wrapping_add(delta as u8);
+            if !all.contains(&[a, b, up]) {
+                all.push([a, b, up]);
+            }
+            let dn = seed_c.wrapping_sub(delta as u8);
+            if !all.contains(&[a, b, dn]) {
+                all.push([a, b, dn]);
+            }
+        }
+        (format!("{a}.{b}.*.*"), all)
+    } else if let Some(sub24) = parse_subnet24(trimmed) {
+        eng.undismiss_subnet(sub24);
+        if let Ok(mut list) = eng.probe_subnets.lock() {
+            if !list.contains(&sub24) {
+                if list.len() >= 16 {
+                    list.remove(0);
+                }
+                list.push(sub24);
+            }
+        }
+        eng.save_probe_subnets();
+        (format!("{}.{}.{}.*", sub24[0], sub24[1], sub24[2]), vec![sub24])
+    } else {
+        return -3;
+    };
+
+    let subnets: Vec<[u8; 3]> = subnets
+        .into_iter()
+        .filter(|s| !eng.is_subnet_dismissed(*s))
+        .collect();
+
+    if eng.deep_scan_active.swap(true, Ordering::SeqCst) {
+        return -4;
+    }
+    eng.deep_scan_cancel.store(false, Ordering::SeqCst);
+    eng.deep_scan_done.store(0, Ordering::SeqCst);
+    eng.deep_scan_total.store(subnets.len() as u64, Ordering::SeqCst);
+    if let Ok(mut slot) = eng.deep_scan_prefix.lock() {
+        *slot = label;
+    }
+
+    // Clone the live discovery socket so replies land directly on our UDP 5684 listener!
+    let tx_socket = eng
+        .discovery_tx
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|s| s.try_clone().ok()));
+    let Some(tx_socket) = tx_socket else {
+        eng.deep_scan_active.store(false, Ordering::SeqCst);
+        return -5;
+    };
+
+    let identity = eng
+        .identity_short
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+
+    std::thread::Builder::new()
+        .name("hashare-deep-scan".to_string())
+        .spawn(move || {
+            struct ScanGuard;
+            impl Drop for ScanGuard {
+                fn drop(&mut self) {
+                    engine().deep_scan_active.store(false, Ordering::SeqCst);
+                }
+            }
+            let _guard = ScanGuard;
+
+            let eng = engine();
+            let lans = crate::net::lans();
+            let Some(primary) = lans.first() else {
+                return;
+            };
+            let local_ip = primary.ip;
+            let local_str = local_ip.to_string();
+            let port = eng.port.load(Ordering::SeqCst);
+            let name = eng.device_name();
+
+            // Pre-build lightweight discovery & HarmonyOS query packets
+            let beacon = discovery::discovery_beacon(&local_str, port, &identity, &name, true);
+            let query = discovery::advertisement_query_harmony(&local_str, port, &identity, &name);
+
+            for (idx, sub) in subnets.iter().enumerate() {
+                if !eng.running.load(Ordering::SeqCst)
+                    || eng.deep_scan_cancel.load(Ordering::SeqCst)
+                {
+                    break;
+                }
+                if eng.is_subnet_dismissed(*sub) {
+                    eng.deep_scan_done.store((idx + 1) as u64, Ordering::SeqCst);
+                    continue;
+                }
+                for host_octet in 1u8..=254u8 {
+                    if !eng.running.load(Ordering::SeqCst)
+                        || eng.deep_scan_cancel.load(Ordering::SeqCst)
+                        || eng.is_subnet_dismissed(*sub)
+                    {
+                        break;
+                    }
+                    let dst = Ipv4Addr::new(sub[0], sub[1], sub[2], host_octet);
+                    if dst == local_ip {
+                        continue;
+                    }
+                    let _ = tx_socket.send(dst, &beacon);
+                    let _ = tx_socket.send(dst, &query);
+                    if host_octet % 64 == 0 {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                eng.deep_scan_done.store((idx + 1) as u64, Ordering::SeqCst);
+            }
+        })
+        .ok();
+
     0
 }
 
@@ -859,17 +1544,40 @@ pub unsafe extern "C" fn hashare_send_files(
 
     let eng = engine();
     let display_name = eng.device_name();
-    let target_port = if port == 0 { discovery::PORT } else { port };
+    let initial_port = if port == 0 {
+        crate::peers::port_for_host(&host_str).unwrap_or(discovery::PORT)
+    } else {
+        port
+    };
 
     let spawned = std::thread::Builder::new()
         .name("hashare-send".to_string())
         .spawn(move || {
             let eng = engine();
+            let _busy_peer = crate::peers::BusyHostGuard::new(&host_str);
             let target_name =
                 crate::peers::name_for_host(&host_str).unwrap_or_else(|| host_str.clone());
             crate::progress::set_target(&target_name);
             let log = |_line: &str| {};
-            match crate::outbound::transmit(&host_str, target_port, &paths, &display_name, &log) {
+            let mut result =
+                crate::outbound::transmit(&host_str, initial_port, &paths, &display_name, &log);
+            // If peer's dynamic port changed while picking files, retry once with latest discovered port
+            if let Err(ref e) = result {
+                if e.kind() == crate::ErrorKind::Network {
+                    if let Some(fresh_port) = crate::peers::port_for_host(&host_str) {
+                        if fresh_port != initial_port {
+                            result = crate::outbound::transmit(
+                                &host_str,
+                                fresh_port,
+                                &paths,
+                                &display_name,
+                                &log,
+                            );
+                        }
+                    }
+                }
+            }
+            match result {
                 Ok(report) => {
                     eng.push_event(serde_json::json!({
                         "kind": "send_ok",
@@ -981,14 +1689,34 @@ pub extern "C" fn hashare_poll_state() -> *mut c_char {
         .map(|ip| ip.to_string())
         .collect();
 
+    let probe_subnets: Vec<String> = eng
+        .probe_subnets_snapshot()
+        .into_iter()
+        .map(|s| format!("{}.{}.{}.*", s[0], s[1], s[2]))
+        .collect();
+
+    let deep_scan_prefix = eng
+        .deep_scan_prefix
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+
     let payload = serde_json::json!({
         "running": eng.running.load(Ordering::SeqCst),
         "port": eng.port.load(Ordering::SeqCst),
+        "udp_port": eng.udp_port.load(Ordering::SeqCst),
+        "udp_bound_port": eng.udp_bound_port.load(Ordering::SeqCst),
+        "udp_fallback": eng.udp_fallback.load(Ordering::SeqCst),
         "device_name": eng.device_name(),
         "dest_dir": eng.dest_dir().display().to_string(),
         "auto_accept": eng.auto_accept.load(Ordering::SeqCst),
         "campus_mode": crate::net::campus_mode(),
         "probe_ips": probe_ips,
+        "probe_subnets": probe_subnets,
+        "deep_scan_active": eng.deep_scan_active.load(Ordering::SeqCst),
+        "deep_scan_prefix": deep_scan_prefix,
+        "deep_scan_done": eng.deep_scan_done.load(Ordering::SeqCst),
+        "deep_scan_total": eng.deep_scan_total.load(Ordering::SeqCst),
         "local_ips": local_ips,
         "identity_short": identity_short,
         "peers": peers,

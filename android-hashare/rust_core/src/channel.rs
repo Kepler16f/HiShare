@@ -566,6 +566,20 @@ impl Listener {
         Ok(Self { inner, ip: ip.to_string(), port: bound.port() })
     }
 
+    /// Bind a secondary data channel (`byte` / `file`), preferring ports adjacent to the main
+    /// control listener (e.g. 5685..5700) so campus inter-VLAN ACLs that block high ephemeral
+    /// ports (32768..60999) still allow the data channel through, falling back to OS port 0.
+    pub fn bind_data(local_ip: &str, base_port: u16) -> Result<Self> {
+        if base_port >= 1024 && base_port <= 65500 {
+            for offset in 1u16..=16u16 {
+                if let Ok(l) = Self::bind("0.0.0.0", base_port + offset) {
+                    return Ok(l);
+                }
+            }
+        }
+        Self::bind("0.0.0.0", 0).or_else(|_| Self::bind(local_ip, 0))
+    }
+
     pub fn try_accept(&self) -> Option<Channel> {
         self.inner.set_nonblocking(true).ok()?;
         let result = self.inner.accept();

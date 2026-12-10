@@ -53,12 +53,16 @@ class HaShareFfi {
   late final _StrArgDart _setDeviceName;
   late final _StrArgDart _setDestDir;
   late final _IntArgDart _setAutoAccept;
+  late final _U16ArgDart _setUdpPort;
   late final _U16ArgDart _startService;
   late final _NoArgDart _stopService;
   late final _NoArgDart _triggerScan;
   late final _IntArgDart _setCampusMode;
   late final _StrArgDart _probeIp;
   late final _StrArgDart _removeProbeIp;
+  late final _StrArgDart _removeProbeSubnet;
+  late final _StrArgDart _startDeepScan;
+  late final _NoArgDart _stopDeepScan;
   late final _RespondConfirmDart _respondConfirm;
   late final _NoArgDart _cancelRecv;
   late final _NoArgDart _cancelSend;
@@ -87,6 +91,8 @@ class HaShareFfi {
         _lib.lookupFunction<_StrArgNative, _StrArgDart>('hashare_set_dest_dir');
     _setAutoAccept = _lib
         .lookupFunction<_IntArgNative, _IntArgDart>('hashare_set_auto_accept');
+    _setUdpPort =
+        _lib.lookupFunction<_U16ArgNative, _U16ArgDart>('hashare_set_udp_port');
     _startService = _lib
         .lookupFunction<_U16ArgNative, _U16ArgDart>('hashare_start_service');
     _stopService =
@@ -99,6 +105,12 @@ class HaShareFfi {
         _lib.lookupFunction<_StrArgNative, _StrArgDart>('hashare_probe_ip');
     _removeProbeIp = _lib
         .lookupFunction<_StrArgNative, _StrArgDart>('hashare_remove_probe_ip');
+    _removeProbeSubnet = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+        'hashare_remove_probe_subnet');
+    _startDeepScan = _lib
+        .lookupFunction<_StrArgNative, _StrArgDart>('hashare_start_deep_scan');
+    _stopDeepScan =
+        _lib.lookupFunction<_NoArgNative, _NoArgDart>('hashare_stop_deep_scan');
     _respondConfirm = _lib.lookupFunction<_RespondConfirmNative,
         _RespondConfirmDart>('hashare_respond_confirm');
     _cancelRecv =
@@ -173,6 +185,8 @@ class HaShareFfi {
 
   int setAutoAccept(bool enabled) => _setAutoAccept(enabled ? 1 : 0);
 
+  int setUdpPort(int port) => _setUdpPort(port);
+
   int startService({int port = 5684}) => _startService(port);
 
   int stopService() => _stopService();
@@ -198,6 +212,26 @@ class HaShareFfi {
       calloc.free(p);
     }
   }
+
+  int removeProbeSubnet(String prefix) {
+    final p = prefix.toNativeUtf8();
+    try {
+      return _removeProbeSubnet(p);
+    } finally {
+      calloc.free(p);
+    }
+  }
+
+  int startDeepScan(String prefix) {
+    final p = prefix.toNativeUtf8();
+    try {
+      return _startDeepScan(p);
+    } finally {
+      calloc.free(p);
+    }
+  }
+
+  int stopDeepScan() => _stopDeepScan();
 
   int respondConfirm(int confirmId, bool accept) =>
       _respondConfirm(confirmId, accept ? 1 : 0);

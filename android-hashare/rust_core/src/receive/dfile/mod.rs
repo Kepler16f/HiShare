@@ -44,9 +44,17 @@ pub(super) fn run_session_once(
         session.total_bytes,
     );
     let _task_guard = crate::progress::Guard::new(task);
-    let local_ip = control
-        .local_ip()
+    let sock_local = control.local_ip();
+    let local_ip = crate::net::best_local_ipv4(&session.peer, sock_local.as_deref())
+        .or(sock_local)
         .unwrap_or_else(|| "0.0.0.0".to_string());
+    let cross_subnet =
+        crate::net::campus_mode() && crate::net::is_cross_subnet(&local_ip, &session.peer);
+    let net_local_ip = if cross_subnet {
+        crate::net::same_subnet_alias(&local_ip, &session.peer)
+    } else {
+        local_ip.clone()
+    };
 
     let verdict: &[u8] = if session.accepted { b"user_confirm" } else { b"user_reject" };
     let verdict_frame = transfer::seal_encrypted_frame(
@@ -79,7 +87,12 @@ pub(super) fn run_session_once(
     let mut byte_channel: Option<Channel> = None;
     let mut file_channel: Option<Channel> = None;
 
+    let base_listen_port = crate::ffi::active_listen_port();
+    let mut byte_port: Option<u16> = None;
     let mut file_port: Option<u16> = None;
+    let mut saw_tag4 = false;
+    let mut tag4_summary = String::new();
+    let mut rx_diag: Vec<String> = Vec::new();
     #[allow(unused_assignments)]
 
     let mut byte_listener: Option<Listener> = None;
@@ -206,8 +219,13 @@ pub(super) fn run_session_once(
             );
         }
         let idle = last_progress.elapsed();
+        let active_idle_limit = if header_seen {
+            idle_limit()
+        } else {
+            Duration::from_secs(8)
+        };
 
-        if idle >= idle_limit() / 3 && !idle_warned {
+        if idle >= active_idle_limit / 3 && !idle_warned {
             idle_warned = true;
             eprintln!(
                 "[等待] 已 {:.0} 秒没有新数据，对方可能已取消或锁屏",
@@ -220,7 +238,7 @@ pub(super) fn run_session_once(
                 );
             }
         }
-        if idle >= idle_limit() {
+        if idle >= active_idle_limit {
             let file_state = file_channel
                 .as_ref()
                 .map(|c| c.close_reason())
@@ -241,6 +259,23 @@ pub(super) fn run_session_once(
             );
 
             let peer_closed = file_state == "eof" || byte_state == "eof";
+            if !header_seen {
+                let diag = if rx_diag.is_empty() {
+                    tag4_summary.clone()
+                } else {
+                    rx_diag.join(" → ")
+                };
+                let stage_msg = if let (Some(bp), true) = (byte_port, byte_channel.is_none()) {
+                    format!("跨网段数据通道未连入（对端未能连接本机端口 {bp}，回包: {diag}）")
+                } else if let (Some(fp), true) = (file_port, file_channel.is_none()) {
+                    format!("跨网段文件通道未连入（对端未能连接本机端口 {fp}，回包: {diag}）")
+                } else if saw_tag4 && !meta_sent {
+                    format!("对端在网络环境校验后中止了跨网段发送（{diag}）")
+                } else {
+                    format!("对端已中止发送或通道协商超时（{:.0} 秒无后续响应，回包: {diag}）", idle.as_secs_f64())
+                };
+                return Err(Error::Protocol(stage_msg));
+            }
             return Err(Error::Protocol(if peer_closed {
                 format!(
                     "对方结束了传输（已关闭数据通道，最后一份数据在 {:.0} 秒前）",
@@ -932,7 +967,8 @@ pub(super) fn run_session_once(
         }
 
         if let Some(wire_frame) = ctl_frame {
-
+            last_progress = Instant::now();
+            idle_warned = false;
             let module = crate::u32_at(&wire_frame, 4).ok_or(Error::Truncated)?;
 
             if module == 9 {
@@ -958,11 +994,44 @@ pub(super) fn run_session_once(
                 };
                 for (tag, value) in fields {
                     if tag == 4 {
-                        let reply = build_tag5_reply(&local_ip)?;
+                        saw_tag4 = true;
+                        let mut peer_ssid = String::new();
+                        if let Ok(sub) = tlv_list(&value) {
+                            let parts: Vec<String> = sub
+                                .iter()
+                                .map(|(st, sv)| {
+                                    let s = String::from_utf8_lossy(sv);
+                                    if *st == 3 {
+                                        let t = s.trim().to_string();
+                                        if !t.is_empty() {
+                                            crate::net::remember_wifi_ssid(&t);
+                                            peer_ssid = t;
+                                        }
+                                    }
+                                    let clean: String = s
+                                        .chars()
+                                        .take(24)
+                                        .map(|c| if c.is_control() { '?' } else { c })
+                                        .collect();
+                                    format!("{st}={clean}")
+                                })
+                                .collect();
+                            tag4_summary = parts.join(",");
+                            if rx_diag.len() < 12 {
+                                rx_diag.push(format!("tag4({tag4_summary})"));
+                            }
+                        }
+                        let reply_ssid = if cross_subnet && !peer_ssid.is_empty() {
+                            Some(peer_ssid.as_str())
+                        } else {
+                            None
+                        };
+                        let reply = build_tag5_reply(&net_local_ip, reply_ssid)?;
                         if debug {
                             eprintln!(
-                                "[trace] tag4→tag5 local_ip={:?} 回复 {} 字节",
-                                local_ip,
+                                "[trace] tag4→tag5 net_local_ip={:?} ssid={:?} 回复 {} 字节",
+                                net_local_ip,
+                                reply_ssid,
                                 reply.len()
                             );
                         }
@@ -973,6 +1042,14 @@ pub(super) fn run_session_once(
                             0,
                         )?)?;
                     } else if tag == 10 {
+                        if rx_diag.len() < 12 {
+                            let addr_txt = tlv_get(&value, 1)
+                                .ok()
+                                .flatten()
+                                .map(|b| String::from_utf8_lossy(&b).chars().take(24).collect::<String>())
+                                .unwrap_or_default();
+                            rx_diag.push(format!("tag10({addr_txt})"));
+                        }
                         if debug {
                             eprintln!(
                                 "[trace] tag10 收到 value={:02X?} tag10_replied={} meta_sent={} my_meta_seq={:?}",
@@ -1092,8 +1169,35 @@ pub(super) fn run_session_once(
                                         "对方取消了本次传输".to_string(),
                                     ));
                                 }
+                                if rx_diag.len() < 12 {
+                                    rx_diag.push(format!(
+                                        "cmd:{}",
+                                        String::from_utf8_lossy(&field).chars().take(20).collect::<String>()
+                                    ));
+                                }
                             }
                         }
+                    } else if tag == 9 {
+                        let sub_info = tlv_list(&value)
+                            .map(|subs| {
+                                subs.iter()
+                                    .map(|(st, sv)| {
+                                        let txt: String = String::from_utf8_lossy(sv)
+                                            .chars()
+                                            .take(24)
+                                            .map(|c| if c.is_control() { '?' } else { c })
+                                            .collect();
+                                        format!("{st}={txt}")
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            })
+                            .unwrap_or_default();
+                        if rx_diag.len() < 12 {
+                            rx_diag.push(format!("tag9({sub_info})"));
+                        }
+                    } else if rx_diag.len() < 12 {
+                        rx_diag.push(format!("m9:t{tag}({}B)", value.len()));
                     }
                 }
                 continue;
@@ -1136,6 +1240,9 @@ pub(super) fn run_session_once(
             );
 
             if header.0 == PEER_META_FRAME {
+                if rx_diag.len() < 12 {
+                    rx_diag.push("META".into());
+                }
                 if debug {
 
                     let info = String::from_utf8_lossy(plain.strip_suffix(&[0]).unwrap_or(&plain));
@@ -1231,11 +1338,15 @@ pub(super) fn run_session_once(
             };
 
             if header.0 == CHANNEL_BYTES && header.1 == 16 && header.3 == 0 {
+                if rx_diag.len() < 12 {
+                    rx_diag.push("CH16".into());
+                }
                 if value["CODE"] != 3 {
                     return Err(Error::Format);
                 }
-                let listener = Listener::bind(&local_ip, 0)?;
+                let listener = Listener::bind_data(&local_ip, base_listen_port)?;
                 let port = listener.port;
+                byte_port = Some(port);
 
                 let body = build_p2p_reply(&local_ip, port);
                 control.transmit(&transfer::seal_channel_frame(
@@ -1245,10 +1356,14 @@ pub(super) fn run_session_once(
                     0,
                 )?)?;
                 byte_listener = Some(listener);
+                last_progress = Instant::now();
                 continue;
             }
 
             if header.0 == CHANNEL_BYTES && header.1 == 17 && header.3 == 0 {
+                if rx_diag.len() < 12 {
+                    rx_diag.push("CH17".into());
+                }
                 if value["CODE"] != 1538 {
                     return Err(Error::Format);
                 }
@@ -1302,7 +1417,7 @@ pub(super) fn run_session_once(
                 }
                 file_key = Some(decode_session_key(&value)?);
 
-                let listener = Listener::bind(&local_ip, 0)?;
+                let listener = Listener::bind_data(&local_ip, base_listen_port)?;
                 let port = listener.port;
                 file_port = Some(port);
                 let _ = file_port;
@@ -1316,6 +1431,7 @@ pub(super) fn run_session_once(
                     0,
                 )?)?;
                 file_listener = Some(listener);
+                last_progress = Instant::now();
                 continue;
             }
 
@@ -1334,7 +1450,10 @@ pub(super) fn run_session_once(
             continue;
         }
 
-        if !progressed {
+        if progressed {
+            last_progress = Instant::now();
+            idle_warned = false;
+        } else {
             std::thread::sleep(Duration::from_millis(10));
         }
 

@@ -142,56 +142,110 @@ class _TransferPageState extends State<TransferPage>
 
   Future<void> _showCampusProbeDialog() async {
     final ipCtrl = TextEditingController();
+    final suggested = widget.controller.suggestedCrossSubnets();
     final added = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('校园网 IP 单播探测'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              '当校园网（如 10.194 / 10.195）禁止广播导致搜不到华为手机或 HiShare 电脑时，输入对方 Wi-Fi IP 即可通过单播发现并互通（无需知道动态端口）。',
-              style: Theme.of(ctx).textTheme.bodySmall?.copyWith(height: 1.45),
-            ),
-            const SizedBox(height: 14),
-            TextField(
-              controller: ipCtrl,
-              autofocus: true,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(
-                labelText: '目标设备 IP 地址',
-                hintText: '例如 10.195.12.88',
-                border: OutlineInputBorder(),
-              ),
-            ),
-            if (widget.controller.snapshot.probeIps.isNotEmpty) ...[
-              const SizedBox(height: 12),
-              Text(
-                '已保存的探测地址：',
-                style: Theme.of(ctx).textTheme.labelMedium,
-              ),
-              const SizedBox(height: 6),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
+        title: const Text('跨网段 / IP 单播探测'),
+        content: AnimatedBuilder(
+          animation: widget.controller,
+          builder: (ctx, _) {
+            final snap = widget.controller.snapshot;
+            return SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  for (final ip in widget.controller.snapshot.probeIps)
-                    InputChip(
-                      label: Text(
-                        ip,
-                        style: const TextStyle(
-                            fontSize: 12, fontFamily: 'monospace'),
-                      ),
-                      onDeleted: () {
-                        widget.controller.removeProbeIp(ip);
-                        Navigator.pop(ctx);
-                      },
+                  Text(
+                    '支持输入单 IP（如 10.195.12.88）、/24 网段（如 10.195.12）或 /16 大网段（如 10.195）进行跨网段单播扫描；点 × 删除的 /24 标签会永久停止扫描，除非手动重新输入。',
+                    style: Theme.of(ctx)
+                        .textTheme
+                        .bodySmall
+                        ?.copyWith(height: 1.45),
+                  ),
+                  if (suggested.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      '一键跨网段深度扫描：',
+                      style: Theme.of(ctx).textTheme.labelMedium,
                     ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        for (final s in suggested)
+                          ActionChip(
+                            avatar: const Icon(Icons.travel_explore_rounded,
+                                size: 16),
+                            label: Text('扫 $s.*.*'),
+                            onPressed: () => Navigator.pop(ctx, s),
+                          ),
+                      ],
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: ipCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: '目标 IP 或网段前缀',
+                      hintText: '如 10.195 或 10.195.12 或 10.195.12.88',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  if (snap.probeSubnets.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      '已记忆的跨段 /24 网段（刷新自动扫）：',
+                      style: Theme.of(ctx).textTheme.labelMedium,
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final sub in snap.probeSubnets)
+                          InputChip(
+                            label: Text(
+                              sub,
+                              style: const TextStyle(
+                                  fontSize: 12, fontFamily: 'monospace'),
+                            ),
+                            onDeleted: () =>
+                                widget.controller.removeProbeSubnet(sub),
+                          ),
+                      ],
+                    ),
+                  ],
+                  if (snap.probeIps.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      '已保存的单 IP 探测目标：',
+                      style: Theme.of(ctx).textTheme.labelMedium,
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final ip in snap.probeIps)
+                          InputChip(
+                            label: Text(
+                              ip,
+                              style: const TextStyle(
+                                  fontSize: 12, fontFamily: 'monospace'),
+                            ),
+                            onDeleted: () =>
+                                widget.controller.removeProbeIp(ip),
+                          ),
+                      ],
+                    ),
+                  ],
                 ],
               ),
-            ],
-          ],
+            );
+          },
         ),
         actions: [
           TextButton(
@@ -200,14 +254,14 @@ class _TransferPageState extends State<TransferPage>
           ),
           FilledButton.icon(
             onPressed: () => Navigator.pop(ctx, ipCtrl.text.trim()),
-            icon: const Icon(Icons.radar_rounded, size: 18),
-            label: const Text('立即单播探测'),
+            icon: const Icon(Icons.travel_explore_rounded, size: 18),
+            label: const Text('开始探测'),
           ),
         ],
       ),
     );
     if (added != null && added.isNotEmpty && mounted) {
-      final err = widget.controller.addProbeIp(added);
+      final err = widget.controller.addProbeTarget(added);
       if (err != null && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
       }
@@ -347,16 +401,44 @@ class _TransferPageState extends State<TransferPage>
                   ),
             ),
           ),
+          if (snap.campusMode)
+            TextButton.icon(
+              onPressed: () {
+                final err = widget.controller.startFullSearch();
+                if (err != null && mounted) {
+                  ScaffoldMessenger.of(context)
+                      .showSnackBar(SnackBar(content: Text(err)));
+                }
+              },
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                foregroundColor: snap.deepScanActive ? cs.error : cs.primary,
+              ),
+              icon: Icon(
+                snap.deepScanActive
+                    ? Icons.stop_circle_outlined
+                    : Icons.search_rounded,
+                size: 18,
+              ),
+              label: Text(snap.deepScanActive ? '停止' : '搜索'),
+            ),
           TextButton.icon(
             onPressed: widget.controller.triggerRefresh,
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+            ),
             icon: const Icon(Icons.refresh_rounded, size: 18),
             label: const Text('刷新'),
           ),
         ],
       ),
       const SizedBox(height: 8),
+      if (snap.campusMode && snap.deepScanActive) ...[
+        _buildDeepScanCard(context, snap),
+        const SizedBox(height: 10),
+      ],
       if (onlinePeers.isEmpty)
-        _buildEmptyDiscoveryCard(context, snap.running)
+        _buildEmptyDiscoveryCard(context, snap.running, snap.campusMode)
       else
         for (final p in onlinePeers) ...[
           _buildPeerCard(context, p),
@@ -377,6 +459,48 @@ class _TransferPageState extends State<TransferPage>
         ],
       ],
     ];
+  }
+
+  Widget _buildDeepScanCard(BuildContext context, EngineSnapshot snap) {
+    final cs = Theme.of(context).colorScheme;
+    final total = snap.deepScanTotal > 0 ? snap.deepScanTotal : 1;
+    final pct = (snap.deepScanDone / total).clamp(0.0, 1.0);
+    return LiquidGlassCard(
+      borderRadius: 18,
+      padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.travel_explore_rounded, size: 18, color: cs.primary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '正在跨网段扫描 ${snap.deepScanPrefix}（${snap.deepScanDone}/${snap.deepScanTotal} 子段）',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w600,
+                    fontSize: 13,
+                  ),
+                ),
+              ),
+              TextButton(
+                onPressed: widget.controller.stopDeepScan,
+                style: TextButton.styleFrom(foregroundColor: cs.error),
+                child: const Text('停止'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(6),
+            child: LinearProgressIndicator(value: pct, minHeight: 5),
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _buildHeroCard(BuildContext context, EngineSnapshot snap) {
@@ -514,14 +638,15 @@ class _TransferPageState extends State<TransferPage>
                 highlighted: snap.autoAccept,
                 onTap: () => widget.controller.setAutoAccept(!snap.autoAccept),
               ),
-              _HeroActionChip(
-                icon: Icons.travel_explore_rounded,
-                label: snap.probeIps.isEmpty
-                    ? '校园网 IP 探测'
-                    : 'IP 探测 (${snap.probeIps.length})',
-                highlighted: false,
-                onTap: _showCampusProbeDialog,
-              ),
+              if (snap.campusMode)
+                _HeroActionChip(
+                  icon: Icons.travel_explore_rounded,
+                  label: (snap.probeIps.length + snap.probeSubnets.length) == 0
+                      ? '校园网 IP 探测'
+                      : 'IP 探测 (${snap.probeIps.length + snap.probeSubnets.length})',
+                  highlighted: false,
+                  onTap: _showCampusProbeDialog,
+                ),
               _HeroActionChip(
                 icon: Icons.lan_rounded,
                 label: '直连 IP 发送',
@@ -856,7 +981,8 @@ class _TransferPageState extends State<TransferPage>
     );
   }
 
-  Widget _buildEmptyDiscoveryCard(BuildContext context, bool running) {
+  Widget _buildEmptyDiscoveryCard(
+      BuildContext context, bool running, bool campusMode) {
     final cs = Theme.of(context).colorScheme;
     return LiquidGlassCard(
       borderRadius: 22,
@@ -877,31 +1003,15 @@ class _TransferPageState extends State<TransferPage>
           ),
           const SizedBox(height: 6),
           Text(
-            '请确保本机与鸿蒙手机、iPad（鸿蒙星河互联）、Windows HiShare 或其他 hAshare 设备连接在同一 Wi-Fi 下，且对端已开启分享。',
+            campusMode
+                ? '请确保本机与鸿蒙手机、iPad（鸿蒙星河互联）、Windows HiShare 或其他 hAshare 设备连接在同一 Wi-Fi 下，且对端已开启分享。可使用「搜索」或「IP 探测」跨网段查找设备。'
+                : '请确保本机与鸿蒙手机、iPad（鸿蒙星河互联）、Windows HiShare 或其他 hAshare 设备连接在同一 Wi-Fi 下，且对端已开启分享。若在校园网跨网段环境，可在「设置 → 高级设置」中开启校园网跨网段支持。',
             textAlign: TextAlign.center,
             style: TextStyle(
               color: cs.onSurfaceVariant,
               fontSize: 12.5,
               height: 1.5,
             ),
-          ),
-          const SizedBox(height: 14),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            alignment: WrapAlignment.center,
-            children: [
-              FilledButton.tonalIcon(
-                onPressed: _showCampusProbeDialog,
-                icon: const Icon(Icons.travel_explore_rounded, size: 18),
-                label: const Text('校园网按 IP 探测'),
-              ),
-              OutlinedButton.icon(
-                onPressed: _showDirectIpDialog,
-                icon: const Icon(Icons.lan_rounded, size: 18),
-                label: const Text('直连 IP 发送'),
-              ),
-            ],
           ),
         ],
       ),

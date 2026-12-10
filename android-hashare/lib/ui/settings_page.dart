@@ -17,6 +17,71 @@ class SettingsPage extends StatelessWidget {
     this.hingeGap = 16,
   });
 
+  Future<void> _editPorts(BuildContext context) async {
+    final tcpCtrl =
+        TextEditingController(text: controller.configuredTcpPort.toString());
+    final udpCtrl =
+        TextEditingController(text: controller.configuredUdpPort.toString());
+    final res = await showDialog<(int, int)>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('自定义协议端口'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '• TCP 传输端口可自由修改（1024–65535），不影响与华为分享 / 鸿蒙 / HiShare 互通。\n'
+                '• UDP 发现端口默认 5684（华为分享协议固定使用 5684）；若被荣耀/华为系统分享占用，hAshare 会自动复用或切入兼容模式，仅在私有 hAshare 互通避冲突时建议更改。',
+                style: Theme.of(ctx).textTheme.bodySmall?.copyWith(height: 1.45),
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: tcpCtrl,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(
+                  labelText: 'TCP 传输监听端口（默认 5684）',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: udpCtrl,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(
+                  labelText: 'UDP 设备发现端口（默认 5684）',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, (5684, 5684)),
+            child: const Text('恢复默认'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () {
+              final tcp = int.tryParse(tcpCtrl.text.trim()) ?? 5684;
+              final udp = int.tryParse(udpCtrl.text.trim()) ?? 5684;
+              Navigator.pop(ctx, (tcp, udp));
+            },
+            child: const Text('保存并重启监听'),
+          ),
+        ],
+      ),
+    );
+    if (res != null) {
+      await controller.updatePorts(tcpPort: res.$1, udpPort: res.$2);
+    }
+  }
+
   Future<void> _editName(BuildContext context) async {
     final ctrl = TextEditingController(text: controller.snapshot.deviceName);
     final res = await showDialog<String>(
@@ -171,14 +236,49 @@ class SettingsPage extends StatelessWidget {
             const Divider(height: 1),
             SwitchListTile(
               secondary: const Icon(Icons.school_outlined),
-              title: const Text('校园网跨网段与单播探测'),
+              title: const Text('校园网跨网段支持'),
               subtitle: const Text(
-                '放行 10.x / 172.16.x / 192.168.x 等跨子网私网设备，刷新时单播扫同 /24 绕过 AP 广播拦截',
+                '默认关闭。开启后支持跨网段搜索、IP 单播探测及跨子网传输协商',
               ),
               value: snap.campusMode,
               onChanged: controller.setCampusMode,
             ),
-            if (snap.probeIps.isNotEmpty) ...[
+            if (snap.campusMode && snap.probeSubnets.isNotEmpty) ...[
+              const Divider(height: 1),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '已记忆的跨段 /24 网段（刷新自动单播）',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: cs.onSurfaceVariant,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final sub in snap.probeSubnets)
+                          InputChip(
+                            label: Text(
+                              sub,
+                              style: const TextStyle(
+                                  fontSize: 12, fontFamily: 'monospace'),
+                            ),
+                            onDeleted: () => controller.removeProbeSubnet(sub),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            if (snap.campusMode && snap.probeIps.isNotEmpty) ...[
               const Divider(height: 1),
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
@@ -225,8 +325,14 @@ class SettingsPage extends StatelessWidget {
             const Divider(height: 1),
             ListTile(
               leading: const Icon(Icons.router_outlined),
-              title: const Text('协议端口'),
-              subtitle: Text('TCP ${snap.port}（传文件） · UDP 5684（设备发现）'),
+              title: const Text('协议端口（点击自定义）'),
+              subtitle: Text(
+                snap.udpFallback
+                    ? 'TCP ${snap.port} · UDP ${snap.udpPort}（兼容绑定 ${snap.udpBoundPort}）'
+                    : 'TCP ${snap.port}（传文件） · UDP ${snap.udpPort}（发现）',
+              ),
+              trailing: const Icon(Icons.chevron_right_rounded),
+              onTap: () => _editPorts(context),
             ),
             const Divider(height: 1),
             ListTile(
