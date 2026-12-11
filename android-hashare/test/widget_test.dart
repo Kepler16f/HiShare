@@ -1,7 +1,52 @@
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hashare/core/models.dart';
+import 'package:hashare/core/native_bridge.dart';
+import 'package:hashare/ui/update_dialog.dart';
 
 void main() {
+  testWidgets('update dialog fits a narrow window and scrolls on desktop', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(320, 600));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    var updateStarted = false;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(platform: TargetPlatform.windows),
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () => showUpdateDialog(
+              context: context,
+              currentVersion: '0.1.1',
+              update: UpdateCheckResult.fromMap({
+                'latestVersion': '0.1.2',
+                'notes': List.filled(25, '- Fixed file transfer').join('\n'),
+                'htmlUrl': 'https://example.com',
+              }),
+              onUpdateNow: () => updateStarted = true,
+              onOpenUrl: (_) {},
+            ),
+            child: const Text('Show update'),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Show update'));
+    await tester.pumpAndSettle();
+    final scrollable = tester.state<ScrollableState>(find.byType(Scrollable));
+    await tester.drag(find.byType(SingleChildScrollView), const Offset(0, -100));
+    await tester.pumpAndSettle();
+    expect(scrollable.position.pixels, greaterThan(0));
+    expect(tester.takeException(), isNull);
+
+    await tester.tap(find.text('立即更新'));
+    await tester.pumpAndSettle();
+    expect(updateStarted, isTrue);
+  });
+
   test('formatBytes formats human-readable sizes', () {
     expect(formatBytes(512), '512 B');
     expect(formatBytes(2048), '2.0 KB');
@@ -35,5 +80,46 @@ void main() {
       'seen_secs_ago': 2,
     });
     expect(phone.kindLabel, '鸿蒙手机');
+  });
+
+  test('SavedDevice matches by exact ID, originalName/name, and host', () {
+    final saved = SavedDevice(
+      id: 'OLD_ID',
+      name: '我的笔记本',
+      originalName: 'DESKTOP-WIN',
+      host: '10.194.97.127',
+      port: 5684,
+      kind: 'computer',
+      customName: true,
+      savedAtMs: 1,
+    );
+
+    // 1. Same IP but rotated ID and renamed peer
+    final sameIpNewId = PeerDevice.fromJson({
+      'id': 'NEW_ID',
+      'name': 'DESKTOP-NEW',
+      'host': '10.194.97.127',
+      'port': 5684,
+      'kind': 'computer',
+      'online': true,
+      'accepts': true,
+      'seen_secs_ago': 1,
+    });
+    expect(saved.matchesHost(sameIpNewId), isTrue);
+    expect(saved.matchesPeer(sameIpNewId), isTrue);
+
+    // 2. Changed BOTH IP and ID, matched via remembered originalName
+    final movedIpNewIdSameName = PeerDevice.fromJson({
+      'id': 'NEW_ID_2',
+      'name': 'DESKTOP-WIN',
+      'host': '10.195.88.99',
+      'port': 5684,
+      'kind': 'computer',
+      'online': true,
+      'accepts': true,
+      'seen_secs_ago': 1,
+    });
+    expect(saved.matchesName(movedIpNewIdSameName), isTrue);
+    expect(saved.matchesPeer(movedIpNewIdSameName), isTrue);
   });
 }

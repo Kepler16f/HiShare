@@ -62,6 +62,7 @@ struct Engine {
     probe_ips: Mutex<Vec<Ipv4Addr>>,
     probe_subnets: Mutex<Vec<[u8; 3]>>,
     dismissed_subnets: Mutex<Vec<[u8; 3]>>,
+    peer_udp_ports: Mutex<std::collections::HashMap<Ipv4Addr, u16>>,
     pending_confirm: Mutex<Option<PendingConfirm>>,
     next_confirm_id: AtomicU64,
     pending_p2p: Mutex<Option<PendingP2p>>,
@@ -97,6 +98,7 @@ impl Engine {
             probe_ips: Mutex::new(Vec::new()),
             probe_subnets: Mutex::new(Vec::new()),
             dismissed_subnets: Mutex::new(Vec::new()),
+            peer_udp_ports: Mutex::new(std::collections::HashMap::new()),
             pending_confirm: Mutex::new(None),
             next_confirm_id: AtomicU64::new(1),
             pending_p2p: Mutex::new(None),
@@ -283,6 +285,9 @@ impl Engine {
             .filter_map(|s| s.trim().parse::<Ipv4Addr>().ok())
             .take(32)
             .collect();
+        for ip in &parsed {
+            crate::net::allow_peer_ip(*ip);
+        }
         if let Ok(mut guard) = self.probe_ips.lock() {
             *guard = parsed;
         }
@@ -371,7 +376,19 @@ fn long_ago(secs: u64) -> Instant {
 
 fn foreign_peer(peer: &str) -> bool {
     match peer.parse::<Ipv4Addr>() {
-        Ok(ip) => !crate::net::allows(ip),
+        Ok(ip) => {
+            if ip.is_loopback() {
+                return false;
+            }
+            if crate::net::is_fake_tun_ip(ip) {
+                return true;
+            }
+            if crate::net::allows(ip) || crate::net::is_private_lan(ip) {
+                crate::net::allow_peer_ip(ip);
+                return false;
+            }
+            true
+        }
         Err(_) => false,
     }
 }
@@ -645,6 +662,8 @@ fn spawn_advertiser(identity: String, udp_port: u16) {
             let mut lans = crate::net::lans();
             let mut last_broadcast = long_ago(10);
             let mut last_answer: Vec<(String, Instant)> = Vec::new();
+            let mut peer_udp_ports: std::collections::HashMap<Ipv4Addr, u16> =
+                std::collections::HashMap::new();
             let mut seen_hosts: Vec<String> = Vec::new();
             let mut last_query = long_ago(60);
             let mut last_cross_keepalive = long_ago(10);
@@ -654,7 +673,7 @@ fn spawn_advertiser(identity: String, udp_port: u16) {
                 let port = eng.port.load(Ordering::SeqCst);
                 let name = eng.device_name();
 
-                for (host, data) in socket.recv_batch(32) {
+                for (host, src_port, data) in socket.recv_batch_with_port(32) {
                     if let Ok(src) = host.parse::<Ipv4Addr>() {
                         let o = src.octets();
                         let src_sub = [o[0], o[1], o[2]];
@@ -665,11 +684,28 @@ fn spawn_advertiser(identity: String, udp_port: u16) {
                                 discovery::parse_discovery_beacon(&data, &host, &lans)
                             {
                                 if peer.id.is_empty() || peer.id != identity {
+                                    if src_port != 0 && src_port != socket.target_port {
+                                        if peer_udp_ports.len() >= 64 {
+                                            peer_udp_ports.clear();
+                                        }
+                                        peer_udp_ports.insert(src, src_port);
+                                        if let Ok(mut map) = eng.peer_udp_ports.lock() {
+                                            if map.len() >= 64 {
+                                                map.clear();
+                                            }
+                                            map.insert(src, src_port);
+                                        }
+                                    }
                                     if confirmable {
-                                        let _ = socket.transmit(
-                                            &host,
-                                            &discovery::discovery_ack(message_id),
-                                        );
+                                        let ack = discovery::discovery_ack(message_id);
+                                        let _ = socket.transmit_port(&host, src_port, &ack);
+                                        if src_port != socket.target_port {
+                                            let _ = socket.transmit(&host, &ack);
+                                        }
+                                    }
+                                    if peer.explicit_off {
+                                        crate::peers::mark_explicit_offline(&peer.id, &peer.host);
+                                        continue;
                                     }
                                     crate::peers::upsert(
                                         &peer.id,
@@ -705,21 +741,29 @@ fn spawn_advertiser(identity: String, udp_port: u16) {
                                             }
                                             last_answer.push((host.clone(), Instant::now()));
                                         }
-                                        if let Some(nic) = lans
-                                            .iter()
-                                            .find(|nic| nic.contains(src))
+                                        let me = crate::net::route_local_ip(src)
+                                            .map(|ip| ip.to_string())
                                             .or_else(|| {
-                                                lans.iter().find(|nic| {
-                                                    crate::net::same_campus_class(nic.ip, src)
-                                                })
-                                            })
-                                            .or_else(|| lans.first())
-                                        {
-                                            let me = nic.ip.to_string();
+                                                lans.iter()
+                                                    .find(|nic| nic.contains(src))
+                                                    .or_else(|| {
+                                                        lans.iter().find(|nic| {
+                                                            crate::net::same_campus_class(
+                                                                nic.ip, src,
+                                                            )
+                                                        })
+                                                    })
+                                                    .or_else(|| lans.first())
+                                                    .map(|nic| nic.ip.to_string())
+                                            });
+                                        if let Some(me) = me {
                                             let answer = discovery::discovery_beacon(
                                                 &me, port, &identity, &name, false,
                                             );
-                                            let _ = socket.transmit(&host, &answer);
+                                            let _ = socket.transmit_port(&host, src_port, &answer);
+                                            if src_port != socket.target_port {
+                                                let _ = socket.transmit(&host, &answer);
+                                            }
                                         }
                                     }
                                 }
@@ -747,18 +791,15 @@ fn spawn_advertiser(identity: String, udp_port: u16) {
                 {
                     lans = crate::net::lans();
                     let campus = crate::net::campus_mode();
-                    let probe_targets = if campus {
-                        eng.probe_ips_snapshot()
-                    } else {
-                        Vec::new()
-                    };
+                    // Always probe explicitly saved probe IPs regardless of campus toggle
+                    let probe_targets = eng.probe_ips_snapshot();
 
                     // 1. Send LAN broadcasts + HarmonyOS CoAP broadcast query IMMEDIATELY first
                     // so same-subnet devices respond in <20ms without waiting behind any unicast sweep!
                     let query_every = if seen_hosts.is_empty() {
                         Duration::from_millis(1200)
                     } else {
-                        Duration::from_secs(8)
+                        Duration::from_secs(5)
                     };
                     let send_query_now =
                         force || do_sweep || followup_due || last_query.elapsed() >= query_every;
@@ -771,21 +812,38 @@ fn spawn_advertiser(identity: String, udp_port: u16) {
                         let _ = socket.send(Ipv4Addr::BROADCAST, &beacon);
                         let _ = socket.send(discovery::MULTICAST, &beacon);
 
-                        for target_ip in &probe_targets {
-                            if *target_ip != nic.ip {
-                                let _ = socket.send(*target_ip, &beacon);
-                            }
-                        }
-
                         if send_query_now {
                             let query = discovery::advertisement_query_harmony(
                                 &be, port, &identity, &name,
                             );
                             let _ = socket.send(nic.broadcast, &query);
                             let _ = socket.send(Ipv4Addr::BROADCAST, &query);
-                            for target_ip in &probe_targets {
-                                if *target_ip != nic.ip {
-                                    let _ = socket.send(*target_ip, &query);
+                        }
+                    }
+
+                    // Unicast probes to explicitly configured probe IPs using the exact OS-routed local IP
+                    for target_ip in &probe_targets {
+                        if lans.iter().any(|n| n.ip == *target_ip) {
+                            continue;
+                        }
+                        crate::net::allow_peer_ip(*target_ip);
+                        let me = crate::net::route_local_ip(*target_ip)
+                            .map(|ip| ip.to_string())
+                            .or_else(|| lans.first().map(|n| n.ip.to_string()));
+                        if let Some(me) = me {
+                            let beacon =
+                                discovery::discovery_beacon(&me, port, &identity, &name, true);
+                            let _ = socket.send(*target_ip, &beacon);
+                            if let Some(&alt_port) = peer_udp_ports.get(target_ip) {
+                                let _ = socket.send_to_port(*target_ip, alt_port, &beacon);
+                            }
+                            if send_query_now {
+                                let query = discovery::advertisement_query_harmony(
+                                    &me, port, &identity, &name,
+                                );
+                                let _ = socket.send(*target_ip, &query);
+                                if let Some(&alt_port) = peer_udp_ports.get(target_ip) {
+                                    let _ = socket.send_to_port(*target_ip, alt_port, &query);
                                 }
                             }
                         }
@@ -800,29 +858,36 @@ fn spawn_advertiser(identity: String, udp_port: u16) {
                             || do_sweep
                             || last_cross_keepalive.elapsed() >= Duration::from_secs(3))
                     {
-                        if let Some(primary) = lans.first() {
-                            let be = primary.ip.to_string();
-                            let beacon =
-                                discovery::discovery_beacon(&be, port, &identity, &name, true);
-                            let query = discovery::advertisement_query_harmony(
-                                &be, port, &identity, &name,
-                            );
-                            for p in crate::peers::snapshot() {
-                                if p.seen.elapsed() > Duration::from_secs(120) {
-                                    continue;
-                                }
-                                let Ok(dst) = p.host.parse::<Ipv4Addr>() else {
-                                    continue;
-                                };
-                                let o = dst.octets();
-                                if eng.is_subnet_dismissed([o[0], o[1], o[2]]) {
-                                    continue;
-                                }
-                                if !lans.iter().any(|nic| nic.contains(dst))
-                                    && !probe_targets.contains(&dst)
-                                {
+                        for p in crate::peers::snapshot() {
+                            if p.seen.elapsed() > Duration::from_secs(120) {
+                                continue;
+                            }
+                            let Ok(dst) = p.host.parse::<Ipv4Addr>() else {
+                                continue;
+                            };
+                            let o = dst.octets();
+                            if eng.is_subnet_dismissed([o[0], o[1], o[2]]) {
+                                continue;
+                            }
+                            if !lans.iter().any(|nic| nic.contains(dst))
+                                && !probe_targets.contains(&dst)
+                            {
+                                let me = crate::net::route_local_ip(dst)
+                                    .map(|ip| ip.to_string())
+                                    .or_else(|| lans.first().map(|n| n.ip.to_string()));
+                                if let Some(be) = me {
+                                    let beacon = discovery::discovery_beacon(
+                                        &be, port, &identity, &name, true,
+                                    );
+                                    let query = discovery::advertisement_query_harmony(
+                                        &be, port, &identity, &name,
+                                    );
                                     let _ = socket.send(dst, &beacon);
                                     let _ = socket.send(dst, &query);
+                                    if let Some(&alt_port) = peer_udp_ports.get(&dst) {
+                                        let _ = socket.send_to_port(dst, alt_port, &beacon);
+                                        let _ = socket.send_to_port(dst, alt_port, &query);
+                                    }
                                 }
                             }
                         }
@@ -967,7 +1032,6 @@ fn serve_one(
             }));
         }
         Ok(result) => {
-            #[cfg(not(windows))]
             for clip_text in crate::receive::take_pending_clips() {
                 eng.push_event(serde_json::json!({
                     "kind": "clip",
@@ -1025,6 +1089,7 @@ pub unsafe extern "C" fn hashare_init(
     data_dir: *const c_char,
     dest_dir: *const c_char,
     device_name: *const c_char,
+    #[allow(unused_variables)]
     tz_offset_secs: i64,
 ) -> i32 {
     let eng = engine();
@@ -1267,9 +1332,77 @@ pub extern "C" fn hashare_start_service(port: u16) -> i32 {
     0
 }
 
+fn broadcast_goodbye(eng: &Engine) {
+    let sock = eng
+        .discovery_tx
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|s| s.try_clone().ok()));
+    let Some(sock) = sock else { return };
+
+    let lans = crate::net::lans();
+    let port = eng.port.load(Ordering::SeqCst);
+    let name = eng.device_name();
+    let identity = eng
+        .identity_short
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    let default_ip = lans
+        .first()
+        .map(|n| n.ip.to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let udp_ports = eng
+        .peer_udp_ports
+        .lock()
+        .map(|m| m.clone())
+        .unwrap_or_default();
+
+    let mut unicast_targets: Vec<Ipv4Addr> = eng.probe_ips_snapshot();
+    for peer in crate::peers::snapshot()
+        .into_iter()
+        .chain(crate::peers::wanted().into_iter())
+    {
+        if let Ok(ip) = peer.host.parse::<Ipv4Addr>() {
+            if !unicast_targets.contains(&ip) {
+                unicast_targets.push(ip);
+            }
+        }
+    }
+
+    for burst in 0..2 {
+        for nic in &lans {
+            let ip = nic.ip.to_string();
+            let bye = discovery::discovery_goodbye(&ip, port, &identity, &name);
+            let _ = sock.send(nic.broadcast, &bye);
+        }
+        let bye_global = discovery::discovery_goodbye(&default_ip, port, &identity, &name);
+        let _ = sock.send(Ipv4Addr::BROADCAST, &bye_global);
+        let _ = sock.send(Ipv4Addr::new(224, 0, 0, 1), &bye_global);
+
+        for dst in &unicast_targets {
+            let me = crate::net::route_local_ip(*dst)
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| default_ip.clone());
+            let bye = discovery::discovery_goodbye(&me, port, &identity, &name);
+            let host = dst.to_string();
+            let _ = sock.transmit(&host, &bye);
+            if let Some(&alt_port) = udp_ports.get(dst) {
+                if alt_port != 0 && alt_port != sock.target_port {
+                    let _ = sock.transmit_port(&host, alt_port, &bye);
+                }
+            }
+        }
+        if burst == 0 {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn hashare_stop_service() -> i32 {
     let eng = engine();
+    broadcast_goodbye(eng);
     eng.deep_scan_cancel.store(true, Ordering::SeqCst);
     eng.running.store(false, Ordering::SeqCst);
     if let Ok(mut slot) = eng.pending_confirm.lock() {
@@ -1314,6 +1447,7 @@ pub unsafe extern "C" fn hashare_probe_ip(ip: *const c_char) -> i32 {
         let eng = engine();
         let o = addr.octets();
         eng.undismiss_subnet([o[0], o[1], o[2]]);
+        crate::net::allow_peer_ip(addr);
         if let Ok(mut list) = eng.probe_ips.lock() {
             if !list.contains(&addr) {
                 if list.len() >= 32 {
@@ -1343,6 +1477,59 @@ pub unsafe extern "C" fn hashare_probe_ip(ip: *const c_char) -> i32 {
         return 0;
     }
     -2
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hashare_ping_ip(ip: *const c_char) -> i32 {
+    let Some(s) = cstr_to_string(ip) else {
+        return -1;
+    };
+    let Ok(addr) = s.trim().parse::<Ipv4Addr>() else {
+        return -2;
+    };
+    let eng = engine();
+    if !eng.running.load(Ordering::SeqCst) {
+        return -3;
+    }
+    crate::net::allow_peer_ip(addr);
+    let tx_socket = eng
+        .discovery_tx
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|s| s.try_clone().ok()));
+    let Some(tx_socket) = tx_socket else {
+        return -4;
+    };
+    let lans = crate::net::lans();
+    let local_ip = crate::net::route_local_ip(addr).or_else(|| {
+        lans.iter()
+            .find(|n| n.contains(addr))
+            .or_else(|| {
+                lans.iter()
+                    .find(|n| crate::net::same_campus_class(n.ip, addr))
+            })
+            .or_else(|| lans.first())
+            .map(|n| n.ip)
+    });
+    let Some(local_ip) = local_ip else {
+        return -5;
+    };
+    if local_ip == addr {
+        return 0;
+    }
+    let local_str = local_ip.to_string();
+    let port = eng.port.load(Ordering::SeqCst);
+    let name = eng.device_name();
+    let identity = eng
+        .identity_short
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    let beacon = discovery::discovery_beacon(&local_str, port, &identity, &name, true);
+    let query = discovery::advertisement_query_harmony(&local_str, port, &identity, &name);
+    let _ = tx_socket.send(addr, &beacon);
+    let _ = tx_socket.send(addr, &query);
+    0
 }
 
 #[no_mangle]
@@ -1669,6 +1856,9 @@ pub unsafe extern "C" fn hashare_send_files(
     }
 
     let eng = engine();
+    if let Ok(addr) = host_str.parse::<Ipv4Addr>() {
+        crate::net::allow_peer_ip(addr);
+    }
     let display_name = eng.device_name();
     let initial_port = if port == 0 {
         crate::peers::port_for_host(&host_str).unwrap_or(discovery::PORT)
@@ -1742,7 +1932,16 @@ pub extern "C" fn hashare_poll_state() -> *mut c_char {
         .map(|n| n.ip.to_string())
         .collect();
 
-    let peers: Vec<serde_json::Value> = crate::peers::snapshot()
+    let mut snap_peers = crate::peers::snapshot();
+    snap_peers.retain(|p| crate::peers::online(p) || p.seen.elapsed() <= Duration::from_secs(180));
+    snap_peers.sort_by(|a, b| {
+        let ao = crate::peers::online(a);
+        let bo = crate::peers::online(b);
+        bo.cmp(&ao)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.host.cmp(&b.host))
+    });
+    let peers: Vec<serde_json::Value> = snap_peers
         .into_iter()
         .map(|p| {
             let is_online = crate::peers::online(&p);

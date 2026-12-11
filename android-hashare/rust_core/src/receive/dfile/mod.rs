@@ -48,8 +48,7 @@ pub(super) fn run_session_once(
     let local_ip = crate::net::best_local_ipv4(&session.peer, sock_local.as_deref())
         .or(sock_local)
         .unwrap_or_else(|| "0.0.0.0".to_string());
-    let cross_subnet =
-        crate::net::campus_mode() && crate::net::is_cross_subnet(&local_ip, &session.peer);
+    let cross_subnet = crate::net::is_cross_subnet(&local_ip, &session.peer);
     let net_local_ip = if cross_subnet {
         crate::net::same_subnet_alias(&local_ip, &session.peer)
     } else {
@@ -229,7 +228,7 @@ pub(super) fn run_session_once(
         } else if saw_tag9 || p2p_active {
             Duration::from_secs(24)
         } else {
-            Duration::from_secs(10)
+            Duration::from_secs(18)
         };
 
         if idle >= active_idle_limit / 3 && !idle_warned {

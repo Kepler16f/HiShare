@@ -1,0 +1,36 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Huawei Share style concentric wireless signal icon: center dot + dual symmetrical rounded arcs -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,9.85 A2.15,2.15 0 1,0 12,14.15 A2.15,2.15 0 1,0 12,9.85 Z" />
+    <!-- Inner left & right arcs (r=5.15, +/-45 deg) -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.05"
+        android:strokeLineCap="round"
+        android:pathData="M8.36,8.36 A5.15,5.15 0 0,0 8.36,15.64" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.05"
+        android:strokeLineCap="round"
+        android:pathData="M15.64,8.36 A5.15,5.15 0 0,1 15.64,15.64" />
+    <!-- Outer left & right arcs (r=8.75, +/-48 deg) -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.05"
+        android:strokeLineCap="round"
+        android:pathData="M6.15,5.50 A8.75,8.75 0 0,0 6.15,18.50" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.05"
+        android:strokeLineCap="round"
+        android:pathData="M17.85,5.50 A8.75,8.75 0 0,1 17.85,18.50" />
+</vector>

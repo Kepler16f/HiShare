@@ -2,10 +2,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-#[cfg(windows)]
-use crate::card;
-
-#[cfg(not(windows))]
+#[allow(dead_code)]
 mod card {
     pub fn set_outgoing(_ours: bool) {}
     pub fn set_batch(_files: usize) {}

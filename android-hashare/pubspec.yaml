@@ -1,7 +1,7 @@
 name: hashare
 description: "hAshare — 华为分享 / 鸿蒙星河互联与 HiShare 局域网快传 Android 版"
 publish_to: 'none'
-version: 0.1.1+13
+version: 0.1.2+20
 
 environment:
   sdk: ^3.13.7
@@ -21,3 +21,5 @@ flutter:
   assets:
     - assets/icon_light.png
     - assets/icon_dark.png
+  shaders:
+    - shaders/liquid_glass.frag

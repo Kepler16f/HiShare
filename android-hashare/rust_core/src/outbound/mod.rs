@@ -205,6 +205,11 @@ fn local_ipv4(peer: &str) -> Result<String> {
         .connect((peer, 9))
         .map_err(|e| Error::Io(e.to_string()))?;
     let addr = socket.local_addr().map_err(|e| Error::Io(e.to_string()))?;
+    if let std::net::IpAddr::V4(ip) = addr.ip() {
+        if crate::net::is_fake_tun_ip(ip) {
+            return Err(Error::Network("未找到有效的物理局域网地址（当前路由指向 VPN 虚拟网卡）".to_string()));
+        }
+    }
     Ok(addr.ip().to_string())
 }
 

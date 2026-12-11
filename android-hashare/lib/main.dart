@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:ui' show DisplayFeatureType;
 
 import 'package:flutter/material.dart';
@@ -10,55 +11,241 @@ import 'ui/history_page.dart';
 import 'ui/liquid_glass.dart';
 import 'ui/settings_page.dart';
 import 'ui/transfer_page.dart';
+import 'ui/update_dialog.dart';
 
-void main() {
-  WidgetsFlutterBinding.ensureInitialized();
-  runApp(const HaShareApp());
+String? _bundledDesktopFontFamily;
+
+Future<void> _loadWindowsBundledFont() async {
+  if (!Platform.isWindows) return;
+  try {
+    final exeDir = File(Platform.resolvedExecutable).parent.path;
+    final candidates = [
+      '$exeDir\\data\\fonts\\NotoSansSC-UI.ttf',
+      'windows\\fonts\\NotoSansSC-UI.ttf',
+    ];
+    for (final path in candidates) {
+      final file = File(path);
+      if (await file.exists()) {
+        final bytes = await file.readAsBytes();
+        final loader = FontLoader('hAshareSans')
+          ..addFont(Future.value(ByteData.sublistView(bytes)));
+        await loader.load();
+        _bundledDesktopFontFamily = 'hAshareSans';
+        return;
+      }
+    }
+  } catch (_) {}
 }
 
-class HaShareApp extends StatelessWidget {
-  const HaShareApp({super.key});
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  LiquidGlassShaders.ensureLoaded();
+  await _loadWindowsBundledFont();
+  final controller = AppController();
+  runApp(HaShareApp(controller: controller));
+  await controller.initialize();
+}
+
+class HaShareApp extends StatefulWidget {
+  final AppController controller;
+
+  const HaShareApp({super.key, required this.controller});
+
+  @override
+  State<HaShareApp> createState() => _HaShareAppState();
+
+  static ThemeData _buildTheme(Brightness brightness) {
+    final isDark = brightness == Brightness.dark;
+    final base = ColorScheme.fromSeed(
+      seedColor: AppPalette.accent,
+      brightness: brightness,
+    );
+    final cs = base.copyWith(
+      primary: isDark ? const Color(0xFF8FA2FF) : AppPalette.accent,
+      secondaryContainer:
+          isDark ? const Color(0xFF24355E) : const Color(0xFFE6EEFF),
+      onSecondaryContainer:
+          isDark ? const Color(0xFFC7D5FF) : const Color(0xFF2745C8),
+      surface: isDark ? const Color(0xFF14161B) : Colors.white,
+      onSurface: isDark ? const Color(0xFFE8EAED) : const Color(0xFF15171C),
+      onSurfaceVariant: isDark ? AppPalette.mutedDark : AppPalette.mutedLight,
+      outlineVariant: isDark
+          ? const Color(0xFF2A2D35)
+          : const Color(0xFFE4E6EB),
+    );
+    final shape20 = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(20),
+    );
+    final fontFamily = _bundledDesktopFontFamily;
+    final fontFallback = Platform.isWindows
+        ? const <String>['Microsoft YaHei UI', 'Segoe UI', 'sans-serif']
+        : null;
+    TextStyle? tune(TextStyle? s, double size, FontWeight w) => s?.copyWith(
+          fontSize: size,
+          fontWeight: w,
+          letterSpacing: -0.1,
+          fontFamily: fontFamily ?? s.fontFamily,
+          fontFamilyFallback: fontFallback,
+        );
+    final rawBaseText = ThemeData(brightness: brightness).textTheme;
+    final baseText = fontFamily != null
+        ? rawBaseText.apply(
+            fontFamily: fontFamily,
+            fontFamilyFallback: fontFallback,
+          )
+        : rawBaseText;
+    final interactionTint = isDark ? const Color(0xFF9BB0FF) : AppPalette.accent;
+    return ThemeData(
+      useMaterial3: true,
+      colorScheme: cs,
+      fontFamily: fontFamily,
+      fontFamilyFallback: fontFallback,
+      scaffoldBackgroundColor: Colors.transparent,
+      splashFactory: InkRipple.splashFactory,
+      hoverColor: interactionTint.withValues(alpha: isDark ? 0.08 : 0.05),
+      focusColor: interactionTint.withValues(alpha: isDark ? 0.11 : 0.07),
+      highlightColor: interactionTint.withValues(alpha: isDark ? 0.12 : 0.08),
+      splashColor: interactionTint.withValues(alpha: isDark ? 0.18 : 0.13),
+      textTheme: baseText.copyWith(
+        headlineSmall: tune(baseText.headlineSmall, 28, FontWeight.w600),
+        titleLarge: tune(baseText.titleLarge, 20, FontWeight.w600),
+        titleMedium: tune(baseText.titleMedium, 16, FontWeight.w600),
+        titleSmall: tune(baseText.titleSmall, 14, FontWeight.w600),
+        bodyMedium: tune(baseText.bodyMedium, 14, FontWeight.w400),
+        bodySmall: tune(baseText.bodySmall, 13, FontWeight.w400),
+      ),
+      pageTransitionsTheme: const PageTransitionsTheme(
+        builders: {
+          TargetPlatform.android: FadeForwardsPageTransitionsBuilder(),
+        },
+      ),
+      dialogTheme: DialogThemeData(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+        backgroundColor: isDark ? const Color(0xFF181A20) : Colors.white,
+        surfaceTintColor: Colors.transparent,
+      ),
+      snackBarTheme: SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+        shape: shape20,
+      ),
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+          ),
+        ).copyWith(
+          overlayColor: WidgetStateProperty<Color?>.fromMap({
+            WidgetState.pressed:
+                interactionTint.withValues(alpha: isDark ? 0.24 : 0.16),
+            WidgetState.hovered:
+                interactionTint.withValues(alpha: isDark ? 0.14 : 0.09),
+          }),
+        ),
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: TextButton.styleFrom(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+          ),
+        ).copyWith(
+          overlayColor: WidgetStateProperty<Color?>.fromMap({
+            WidgetState.pressed:
+                interactionTint.withValues(alpha: isDark ? 0.18 : 0.12),
+            WidgetState.hovered:
+                interactionTint.withValues(alpha: isDark ? 0.10 : 0.07),
+          }),
+        ),
+      ),
+      iconButtonTheme: IconButtonThemeData(
+        style: ButtonStyle(
+          overlayColor: WidgetStateProperty<Color?>.fromMap({
+            WidgetState.pressed:
+                interactionTint.withValues(alpha: isDark ? 0.20 : 0.13),
+            WidgetState.hovered:
+                interactionTint.withValues(alpha: isDark ? 0.11 : 0.07),
+          }),
+        ),
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        border: OutlineInputBorder(borderRadius: BorderRadius.circular(14)),
+      ),
+      dividerTheme: DividerThemeData(
+        color: cs.outlineVariant.withValues(alpha: 0.6),
+        thickness: 1,
+      ),
+      listTileTheme: const ListTileThemeData(
+        contentPadding: EdgeInsets.symmetric(horizontal: 16),
+      ),
+      progressIndicatorTheme: ProgressIndicatorThemeData(
+        linearMinHeight: 4,
+        linearTrackColor: cs.primary.withValues(alpha: 0.12),
+      ),
+    );
+  }
+}
+
+class _HaShareAppState extends State<HaShareApp> {
+  AppController get _controller => widget.controller;
+  late final ThemeData _lightTheme = HaShareApp._buildTheme(Brightness.light);
+  late final ThemeData _darkTheme = HaShareApp._buildTheme(Brightness.dark);
+  late ThemeMode _themeMode = _controller.themeMode;
+  late LiquidGlassMode _glassMode = _controller.liquidGlassMode;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller.addListener(_syncVisualPrefs);
+  }
+
+  void _syncVisualPrefs() {
+    if (_themeMode != _controller.themeMode ||
+        _glassMode != _controller.liquidGlassMode) {
+      setState(() {
+        _themeMode = _controller.themeMode;
+        _glassMode = _controller.liquidGlassMode;
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.removeListener(_syncVisualPrefs);
+    _controller.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
-    const seed = Color(0xFF0A58FF);
-    return MaterialApp(
-      title: 'hAshare',
-      debugShowCheckedModeBanner: false,
-      themeMode: ThemeMode.system,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: seed,
-          brightness: Brightness.light,
-        ),
-        scaffoldBackgroundColor: Colors.transparent,
+    return LiquidGlassScope(
+      mode: _glassMode,
+      child: MaterialApp(
+        title: 'hAshare',
+        debugShowCheckedModeBanner: false,
+        themeMode: _themeMode,
+        theme: _lightTheme,
+        darkTheme: _darkTheme,
+        home: HomeShell(controller: _controller),
       ),
-      darkTheme: ThemeData(
-        useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: seed,
-          brightness: Brightness.dark,
-        ),
-        scaffoldBackgroundColor: Colors.transparent,
-      ),
-      home: const HomeShell(),
     );
   }
 }
 
 class HomeShell extends StatefulWidget {
-  const HomeShell({super.key});
+  final AppController controller;
+
+  const HomeShell({super.key, required this.controller});
 
   @override
   State<HomeShell> createState() => _HomeShellState();
 }
 
 class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
-  final AppController _controller = AppController();
+  AppController get _controller => widget.controller;
   int _tabIndex = 0;
   int? _shownConfirmId;
   bool _confirmSheetOpen = false;
+  ModalBottomSheetRoute<void>? _confirmRoute;
+  bool? _lastWindowDark;
 
   static const _navItems = [
     GlassNavItem(
@@ -86,12 +273,13 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     _controller.onEventToast = _onEventToast;
     _controller.onUpdateAvailable = _showUpdateDialog;
     _controller.onBannerMessage = _showBanner;
-    _controller.initialize();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _onStateChanged());
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      _onStateChanged();
       _controller.refreshLanInterfaces();
       if (_controller.snapshot.running) {
         _controller.triggerRefresh();
@@ -121,84 +309,70 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   Future<void> _showUpdateDialog(UpdateCheckResult update) async {
     if (!mounted) return;
-    final sizeText =
-        update.apkSize > 0 ? ' · ${formatBytes(update.apkSize)}' : '';
-    await showDialog<void>(
+    await showUpdateDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('发现新版本 v${update.latestVersion}'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '当前版本：v${_controller.appVersion} → 最新版本：v${update.latestVersion}$sizeText',
-                style: const TextStyle(fontWeight: FontWeight.w600),
-              ),
-              if (update.notes.isNotEmpty) ...[
-                const SizedBox(height: 12),
-                Text(
-                  update.notes,
-                  style: const TextStyle(fontSize: 13, height: 1.45),
-                ),
-              ],
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('稍后再说'),
-          ),
-          if (update.htmlUrl.isNotEmpty)
-            TextButton(
-              onPressed: () {
-                Navigator.pop(ctx);
-                _controller.openUrl(update.htmlUrl);
-              },
-              child: const Text('浏览器查看'),
-            ),
-          FilledButton.icon(
-            onPressed: () {
-              Navigator.pop(ctx);
-              _controller.startBackgroundUpdate(update);
-            },
-            icon: const Icon(Icons.download_rounded, size: 18),
-            label: const Text('后台下载更新'),
-          ),
-        ],
-      ),
+      currentVersion: _controller.appVersion,
+      update: update,
+      onUpdateNow: () => _controller.startBackgroundUpdate(update),
+      onOpenUrl: (url) => _controller.openUrl(url),
     );
   }
 
   void _onStateChanged() {
     if (!mounted) return;
+    final canShowUi = !Platform.isAndroid ||
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+    if (canShowUi) _controller.scheduleAutomaticUpdateCheck();
     final pending = _controller.snapshot.pendingConfirm;
-    if (pending != null && _shownConfirmId != pending.id && !_confirmSheetOpen) {
+    if (pending != null &&
+        canShowUi &&
+        _shownConfirmId != pending.id &&
+        !_confirmSheetOpen) {
       _shownConfirmId = pending.id;
       _confirmSheetOpen = true;
-      WidgetsBinding.instance
-          .addPostFrameCallback((_) => _openConfirmSheet(pending.id));
+      if (Platform.isWindows) {
+        NativeBridge.bringToFront();
+      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _controller.snapshot.pendingConfirm?.id != pending.id) {
+          return;
+        }
+        if (Platform.isAndroid &&
+            WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+          _confirmSheetOpen = false;
+          _shownConfirmId = null;
+          return;
+        }
+        _openConfirmSheet(pending.id);
+      });
     } else if (pending == null && _confirmSheetOpen) {
       _confirmSheetOpen = false;
-      if (Navigator.of(context).canPop()) {
-        Navigator.of(context).pop();
+      final route = _confirmRoute;
+      if (route != null && route.isActive) {
+        route.navigator?.removeRoute(route);
       }
     }
     setState(() {});
   }
 
   Future<void> _openConfirmSheet(int confirmId) async {
-    await showModalBottomSheet<void>(
-      context: context,
+    final navigator = Navigator.of(context);
+    final localizations = MaterialLocalizations.of(context);
+    final route = ModalBottomSheetRoute<void>(
+      capturedThemes: InheritedTheme.capture(
+        from: context,
+        to: navigator.context,
+      ),
+      barrierLabel: localizations.scrimLabel,
+      modalBarrierColor: Theme.of(context).bottomSheetTheme.modalBarrierColor,
+      isScrollControlled: false,
       isDismissible: false,
       enableDrag: false,
       backgroundColor: Colors.transparent,
       builder: (ctx) {
         return AnimatedBuilder(
           animation: _controller,
-          builder: (_, __) {
+          builder: (_, _) {
             final p = _controller.snapshot.pendingConfirm;
             if (p == null || p.id != confirmId) {
               return const SizedBox(height: 120);
@@ -214,6 +388,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                 child: LiquidGlassCard(
                   borderRadius: 28,
                   blurSigma: 26,
+                  enableBackdrop: !Platform.isWindows,
                   padding: const EdgeInsets.fromLTRB(22, 20, 22, 20),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
@@ -239,9 +414,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                               children: [
                                 Text(
                                   '收到来自 ${p.peerName} 的分享',
-                                  style: Theme.of(ctx)
-                                      .textTheme
-                                      .titleMedium
+                                  style: Theme.of(ctx).textTheme.titleMedium
                                       ?.copyWith(fontWeight: FontWeight.w800),
                                 ),
                                 Text(
@@ -261,7 +434,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                         width: double.infinity,
                         padding: const EdgeInsets.all(14),
                         decoration: BoxDecoration(
-                          color: cs.surfaceContainerHighest.withValues(alpha: 0.6),
+                          color: cs.surfaceContainerHighest.withValues(
+                            alpha: 0.6,
+                          ),
                           borderRadius: BorderRadius.circular(16),
                         ),
                         child: Row(
@@ -302,8 +477,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                                 _controller.respondConfirm(p.id, false);
                               },
                               style: OutlinedButton.styleFrom(
-                                padding:
-                                    const EdgeInsets.symmetric(vertical: 14),
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 14,
+                                ),
                                 shape: RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(16),
                                 ),
@@ -318,8 +494,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                                 _controller.respondConfirm(p.id, true);
                               },
                               style: FilledButton.styleFrom(
-                                padding:
-                                    const EdgeInsets.symmetric(vertical: 14),
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 14,
+                                ),
                                 shape: RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(16),
                                 ),
@@ -338,14 +515,18 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         );
       },
     );
-    _confirmSheetOpen = false;
+    _confirmRoute = route;
+    await navigator.push(route);
+    if (identical(_confirmRoute, route)) {
+      _confirmRoute = null;
+      _confirmSheetOpen = false;
+    }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _controller.removeListener(_onStateChanged);
-    _controller.dispose();
     super.dispose();
   }
 
@@ -366,51 +547,61 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
 
     final isLandscape = size.width > size.height;
-    // Use floating side rail ONLY on wide landscape or large tablets (>= 840dp).
-    // Portrait 8-9" tablets (e.g. Legion Y700 ~600-720dp) and square foldables keep
-    // the floating bottom bar so full horizontal width stays spacious and unsquished.
-    final useSideRail = size.width >= 840 || (isLandscape && size.width >= 680);
-    final contentWidth = size.width - (useSideRail ? 96.0 : 0.0);
-    // Split into 2 columns ONLY when each column gets comfortable room (>= 330dp),
-    // or on an unfolded foldable with a physical vertical hinge (>= 620dp content width).
+    // 窗口尺寸类：
+    //  < 600 → 底部胶囊栏 + 单栏
+    //  横屏且宽 >= 560，或宽 >= 840 → 侧边窄栏 + 双栏（手机横屏也适用）
+    // 竖屏 600–840 的平板仍保持底部栏，避免内容被挤压。
+    final useSideRail = size.width >= 840 || (isLandscape && size.width >= 560);
+    final contentWidth = size.width - (useSideRail ? 74.0 : 0.0);
     final useTwoColumn =
-        contentWidth >= 680 || (hasVerticalHinge && contentWidth >= 620);
+        contentWidth >= 680 ||
+        (isLandscape && contentWidth >= 500) ||
+        (hasVerticalHinge && contentWidth >= 620);
+    // 横屏矮屏：压缩 AppBar / 间距，把纵向空间还给内容
+    final compact = isLandscape && size.height < 480;
 
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    if (Platform.isWindows && _lastWindowDark != isDark) {
+      _lastWindowDark = isDark;
+      NativeBridge.setWindowDarkMode(isDark);
+    }
     final titles = ['hAshare', '传输记录', '设置'];
 
     final content = !_controller.initialized
         ? const Center(child: CircularProgressIndicator())
         : _controller.initError != null
-            ? Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Text('核心初始化失败：${_controller.initError}'),
-                ),
-              )
-            : IndexedStack(
-                index: _tabIndex,
-                children: [
-                  TransferPage(
-                    controller: _controller,
-                    useTwoColumn: useTwoColumn,
-                    hasBottomBar: !useSideRail,
-                    hingeGap: hingeGap,
-                  ),
-                  HistoryPage(
-                    controller: _controller,
-                    useTwoColumn: useTwoColumn,
-                    hasBottomBar: !useSideRail,
-                    hingeGap: hingeGap,
-                  ),
-                  SettingsPage(
-                    controller: _controller,
-                    useTwoColumn: useTwoColumn,
-                    hasBottomBar: !useSideRail,
-                    hingeGap: hingeGap,
-                  ),
-                ],
-              );
+        ? Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Text('核心初始化失败：${_controller.initError}'),
+            ),
+          )
+        : IndexedStack(
+            index: _tabIndex,
+            children: [
+              TransferPage(
+                controller: _controller,
+                useTwoColumn: useTwoColumn,
+                hasBottomBar: !useSideRail,
+                hingeGap: hingeGap,
+                compact: compact,
+              ),
+              HistoryPage(
+                controller: _controller,
+                useTwoColumn: useTwoColumn,
+                hasBottomBar: !useSideRail,
+                hingeGap: hingeGap,
+                compact: compact,
+              ),
+              SettingsPage(
+                controller: _controller,
+                useTwoColumn: useTwoColumn,
+                hasBottomBar: !useSideRail,
+                hingeGap: hingeGap,
+                compact: compact,
+              ),
+            ],
+          );
 
     return LiquidBackground(
       child: Scaffold(
@@ -420,6 +611,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           backgroundColor: Colors.transparent,
           elevation: 0,
           scrolledUnderElevation: 0,
+          toolbarHeight: compact ? 44 : 56,
           systemOverlayStyle: isDark
               ? SystemUiOverlayStyle.light.copyWith(
                   statusBarColor: Colors.transparent,
@@ -445,12 +637,22 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               ],
               Text(
                 titles[_tabIndex],
-                style: const TextStyle(fontWeight: FontWeight.w800),
+                style: TextStyle(
+                  fontWeight: FontWeight.w600,
+                  fontSize: compact ? 18 : 22,
+                  letterSpacing: -0.3,
+                ),
               ),
             ],
           ),
           centerTitle: false,
           actions: [
+            if (Platform.isWindows && _tabIndex == 0)
+              IconButton(
+                onPressed: _controller.openReceiveFolder,
+                icon: const Icon(Icons.folder_open_rounded),
+                tooltip: '打开接收文件夹',
+              ),
             if (_tabIndex == 0)
               IconButton(
                 onPressed: _controller.triggerRefresh,
@@ -465,12 +667,20 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                   LiquidFloatingSideRail(
                     currentIndex: _tabIndex,
                     items: _navItems,
+                    compact: compact,
                     onTap: (i) {
                       setState(() => _tabIndex = i);
                       if (i == 1) _controller.refreshHistory();
                     },
                   ),
-                  Expanded(child: content),
+                  Expanded(
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 1100),
+                        child: content,
+                      ),
+                    ),
+                  ),
                 ],
               )
             : content,

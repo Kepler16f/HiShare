@@ -22,7 +22,6 @@ pub use cancel::{record_drained, request_cancel_recv};
 pub(crate) fn is_recv_cancelled() -> bool {
     recv_cancel_requested()
 }
-#[cfg(not(windows))]
 pub use clip::take_pending_clips;
 
 use std::path::{Path, PathBuf};

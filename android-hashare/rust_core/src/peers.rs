@@ -14,6 +14,10 @@ pub struct PeerInfo {
 
     pub gap: Duration,
     pub accepts: bool,
+    pub accepts_seen: Option<Instant>,
+    pub non_accepts_streak: u32,
+    pub accepts_streak: u32,
+    pub had_non_accepts: bool,
 }
 
 static PEERS: Mutex<Vec<PeerInfo>> = Mutex::new(Vec::new());
@@ -97,6 +101,10 @@ fn parse_targets(text: &str) -> Vec<PeerInfo> {
                 seen: stale,
                 gap: Duration::ZERO,
                 accepts: true,
+                accepts_seen: None,
+                non_accepts_streak: 0,
+                accepts_streak: 0,
+                had_non_accepts: false,
             })
         })
         .collect()
@@ -155,9 +163,19 @@ fn bump() {
 }
 
 pub const ONLINE_WINDOW: Duration = Duration::from_secs(30);
-const ONLINE_WINDOW_FLOOR: Duration = Duration::from_secs(15);
-const RHYTHM_MEMORY: Duration = Duration::from_secs(60);
+const ONLINE_WINDOW_FLOOR: Duration = Duration::from_secs(18);
+const RHYTHM_MEMORY: Duration = Duration::from_secs(45);
 const GAP_WEIGHT: u32 = 3;
+/// Interleaved non-share DSoftBus beacons (missing capability bit 256) from
+/// Huawei / HarmonyOS devices must not immediately flip an active peer to
+/// "未开分享". Require sustained absence of share beacons before downgrading,
+/// and require 2 consecutive share beacons to re-promote a previously
+/// non-accepting (contacts-only / share-off) device so stray packets don't flap.
+const ACCEPTS_HOLD_WINDOW: Duration = Duration::from_secs(12);
+const ACCEPTS_MAX_HOLD: Duration = Duration::from_secs(18);
+const NON_ACCEPTS_STREAK_MIN: u32 = 4;
+const REPROMOTE_STREAK_MIN: u32 = 2;
+const REPROMOTE_WINDOW: Duration = Duration::from_secs(15);
 
 static BUSY_HOSTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -272,47 +290,112 @@ pub fn upsert(id: &str, name: &str, host: &str, port: u16, kind: &str, accepts: 
     if let Some(index) = index {
 
         let slot = &mut list[index];
+        let now = Instant::now();
         let mut changed = false;
+
         if !id.is_empty() && slot.id != id {
             slot.id.clear();
             slot.id.push_str(id);
             changed = true;
         }
-        if slot.name != name {
-            slot.name.clear();
-            slot.name.push_str(name);
-            changed = true;
-        }
 
-        if slot.host != host {
-            slot.host.clear();
-            slot.host.push_str(host);
-            changed = true;
+        if accepts {
+            let recent_accept = slot
+                .accepts_seen
+                .map(|t| now.saturating_duration_since(t) <= REPROMOTE_WINDOW)
+                .unwrap_or(false);
+            slot.accepts_streak = if recent_accept {
+                slot.accepts_streak.saturating_add(1)
+            } else {
+                1
+            };
+            slot.accepts_seen = Some(now);
+            slot.non_accepts_streak = 0;
+
+            let can_promote =
+                slot.accepts || !slot.had_non_accepts || slot.accepts_streak >= REPROMOTE_STREAK_MIN;
+            if can_promote && !slot.accepts {
+                slot.accepts = true;
+                changed = true;
+            }
+            if slot.name != name && !name.is_empty() {
+                slot.name.clear();
+                slot.name.push_str(name);
+                changed = true;
+            }
+            if slot.host != host {
+                slot.host.clear();
+                slot.host.push_str(host);
+                changed = true;
+            }
+            if port > 0 && slot.port != port {
+                slot.port = port;
+                changed = true;
+            }
+            if slot.kind != kind {
+                slot.kind.clear();
+                slot.kind.push_str(kind);
+                changed = true;
+            }
+            let gap = now.saturating_duration_since(slot.seen);
+            slot.gap = next_gap(slot.gap, gap);
+            slot.seen = now;
+        } else {
+            slot.had_non_accepts = true;
+            slot.accepts_streak = 0;
+            slot.non_accepts_streak = slot.non_accepts_streak.saturating_add(1);
+            let should_ignore_non_share = slot.accepts && {
+                if is_host_busy(host) {
+                    true
+                } else {
+                    let elapsed = slot
+                        .accepts_seen
+                        .map(|t| now.saturating_duration_since(t))
+                        .unwrap_or(ACCEPTS_MAX_HOLD);
+                    !(elapsed >= ACCEPTS_MAX_HOLD
+                        || (elapsed >= ACCEPTS_HOLD_WINDOW
+                            && slot.non_accepts_streak >= NON_ACCEPTS_STREAK_MIN))
+                }
+            };
+
+            if should_ignore_non_share {
+                // Keep `accepts` intact during the short hold window without extending
+                // `slot.seen` indefinitely if the peer stops sending share beacons.
+            } else {
+                if slot.accepts {
+                    slot.accepts = false;
+                    changed = true;
+                }
+                if slot.name != name && !name.is_empty() {
+                    slot.name.clear();
+                    slot.name.push_str(name);
+                    changed = true;
+                }
+                if slot.host != host {
+                    slot.host.clear();
+                    slot.host.push_str(host);
+                    changed = true;
+                }
+                if port > 0 && slot.port != port {
+                    slot.port = port;
+                    changed = true;
+                }
+                if slot.kind != kind {
+                    slot.kind.clear();
+                    slot.kind.push_str(kind);
+                    changed = true;
+                }
+                let gap = now.saturating_duration_since(slot.seen);
+                slot.gap = next_gap(slot.gap, gap);
+                slot.seen = now;
+            }
         }
-        if slot.port != port {
-            slot.port = port;
-            changed = true;
-        }
-        if slot.kind != kind {
-            slot.kind.clear();
-            slot.kind.push_str(kind);
-            changed = true;
-        }
-        if slot.accepts != accepts && !(is_host_busy(host) && !accepts) {
-            slot.accepts = accepts;
-            changed = true;
-        }
-        let now = Instant::now();
-        let gap = now.saturating_duration_since(slot.seen);
-        slot.gap = next_gap(slot.gap, gap);
-        slot.seen = now;
         if changed {
             bump();
         }
         drop(list);
         if let Some(previous) = replaced {
-            #[cfg(windows)]
-            crate::tray::log_line(&format!(
+            crate::report::log(&format!(
                 "[发现] {} 的地址 {} 已属于另一台设备，旧记录已移除",
                 previous, host
             ));
@@ -330,17 +413,44 @@ pub fn upsert(id: &str, name: &str, host: &str, port: u16, kind: &str, accepts: 
             list.remove(index);
         }
     }
+    let now = Instant::now();
     list.push(PeerInfo {
         id: id.to_string(),
         name: name.to_string(),
         host: host.to_string(),
         port,
         kind: kind.to_string(),
-        seen: Instant::now(),
+        seen: now,
         gap: Duration::ZERO,
         accepts,
+        accepts_seen: if accepts { Some(now) } else { None },
+        non_accepts_streak: if accepts { 0 } else { 1 },
+        accepts_streak: if accepts { 1 } else { 0 },
+        had_non_accepts: !accepts,
     });
     bump();
+}
+
+/// Immediately marks a peer as non-accepting/offline upon receiving an explicit goodbye packet.
+pub fn mark_explicit_offline(id: &str, host: &str) {
+    let Ok(mut list) = PEERS.lock() else { return };
+    let mut changed = false;
+    for slot in list.iter_mut() {
+        let matches = (!id.is_empty() && slot.id == id) || (!host.is_empty() && slot.host == host);
+        if matches {
+            if slot.accepts {
+                slot.accepts = false;
+                changed = true;
+            }
+            slot.accepts_seen = None;
+            slot.accepts_streak = 0;
+            slot.non_accepts_streak = NON_ACCEPTS_STREAK_MIN;
+            slot.had_non_accepts = true;
+        }
+    }
+    if changed {
+        bump();
+    }
 }
 
 pub fn snapshot() -> Vec<PeerInfo> {
@@ -398,8 +508,7 @@ pub fn wanted() -> Vec<PeerInfo> {
     if !learned.is_empty() {
         bump();
         save_targets();
-        #[cfg(windows)]
-        crate::tray::log_line(&format!(
+        crate::report::log(&format!(
             "[目标] 已记住设备标识（以后换 IP 也认得住）：{}",
             learned.join("、")
         ));
@@ -695,18 +804,23 @@ pub(crate) fn upsert_aged(
 mod tests {
     use super::*;
 
-    const OVER_OFFLINE: Duration = Duration::from_secs(16);
+    const OVER_OFFLINE: Duration = Duration::from_secs(91);
 
     fn peer(name: &str, host: &str, age: Duration) -> PeerInfo {
+        let seen = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
         PeerInfo {
             id: String::new(),
             name: name.to_string(),
             host: host.to_string(),
             port: 1234,
             kind: "phone".to_string(),
-            seen: Instant::now().checked_sub(age).unwrap_or_else(Instant::now),
+            seen,
             gap: Duration::ZERO,
             accepts: true,
+            accepts_seen: Some(seen),
+            non_accepts_streak: 0,
+            accepts_streak: 1,
+            had_non_accepts: false,
         }
     }
 
@@ -787,23 +901,31 @@ mod tests {
         reset();
     }
 
+    fn age_accepts_seen(host: &str, age: Duration) {
+        if let Ok(mut list) = PEERS.lock() {
+            if let Some(p) = list.iter_mut().find(|p| p.host == host) {
+                p.accepts_seen = Instant::now().checked_sub(age);
+            }
+        }
+    }
+
     #[test]
-    fn chatty_peer_goes_offline_after_four_missed_beacons() {
-        let mut p = peer("手机A", "10.9.2.1", Duration::from_millis(3500));
+    fn chatty_peer_keeps_floor_window() {
+        let mut p = peer("手机A", "10.9.2.1", Duration::from_secs(12));
         p.gap = Duration::from_secs(1);
-        assert_eq!(offline_after(&p), Duration::from_secs(4), "1 Hz 广播只等 4 s");
-        assert!(online(&p), "3.5 s 没包，还在窗口内");
+        assert_eq!(offline_after(&p), ONLINE_WINDOW_FLOOR, "高频广播仍保留防抖下限");
+        assert!(online(&p), "12 s 没包，仍在防抖窗口内");
 
         p.seen = Instant::now()
-            .checked_sub(Duration::from_millis(4200))
+            .checked_sub(ONLINE_WINDOW_FLOOR + Duration::from_secs(2))
             .unwrap_or_else(Instant::now);
-        assert!(!online(&p), "漏掉 4 个包就该变灰");
+        assert!(!online(&p), "超过窗口后变离线");
     }
 
     #[test]
     fn unknown_rhythm_keeps_the_long_window() {
         let p = peer("手机A", "10.9.2.2", Duration::from_secs(10));
-        assert_eq!(offline_after(&p), ONLINE_WINDOW, "没学到节奏时沿用 15 s");
+        assert_eq!(offline_after(&p), ONLINE_WINDOW, "没学到节奏时沿用长窗口");
         assert!(online(&p));
         assert!(!online(&peer("手机A", "10.9.2.2", OVER_OFFLINE)));
     }
@@ -811,10 +933,10 @@ mod tests {
     #[test]
     fn slow_rhythm_scales_the_window() {
         let mut p = peer("手机A", "10.9.2.3", Duration::ZERO);
-        p.gap = Duration::from_secs(3);
-        assert_eq!(offline_after(&p), Duration::from_secs(9), "3 s 一包就等 3 包");
         p.gap = Duration::from_secs(8);
-        assert_eq!(offline_after(&p), ONLINE_WINDOW, "稀疏广播不许超过 15 s");
+        assert_eq!(offline_after(&p), Duration::from_secs(24), "8 s 一包等 3 包");
+        p.gap = Duration::from_secs(40);
+        assert_eq!(offline_after(&p), ONLINE_WINDOW, "稀疏广播不许超过上限");
     }
 
     #[test]
@@ -830,14 +952,14 @@ mod tests {
             "一次抖动只拉高四分之一"
         );
         assert_eq!(
-            next_gap(Duration::from_secs(1), Duration::from_secs(90)),
+            next_gap(Duration::from_secs(1), Duration::from_secs(120)),
             Duration::ZERO,
-            "隔了一分钟以上不算节奏，下次重新学"
+            "隔过记忆阈值不算节奏，下次重新学"
         );
     }
 
     #[test]
-    fn close_share_turns_target_offline_before_timeout() {
+    fn close_share_turns_target_offline_after_hysteresis() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset();
         upsert("", "手机A", "10.9.3.1", 1234, "phone", true);
@@ -845,12 +967,21 @@ mod tests {
         toggle_target(&first);
         assert_eq!(selected().len(), 1);
 
+        // Single stray non-share beacon must NOT cause flapping
         upsert("", "手机A", "10.9.3.1", 1234, "phone", false);
-        assert!(selected().is_empty(), "关分享的回包 cap 无 256 位，当场掉选");
+        assert_eq!(selected().len(), 1, "单次无 256 位回包不应立刻抖动掉线");
+
+        // Sustained absence of share beacons past ACCEPTS_MAX_HOLD downgrades cleanly
+        age_accepts_seen("10.9.3.1", ACCEPTS_MAX_HOLD + Duration::from_secs(1));
+        upsert("", "手机A", "10.9.3.1", 1234, "phone", false);
+        assert!(selected().is_empty(), "持续无分享位后应平稳降级");
         assert_eq!(wanted().len(), 1, "意图仍在，重开分享自动勾回");
 
+        // Re-promoting a previously non-accepting peer requires 2 share beacons
         upsert("", "手机A", "10.9.3.1", 1234, "phone", true);
-        assert_eq!(selected().len(), 1, "重新允许接收后自动回到选中");
+        assert!(selected().is_empty(), "单包防抖，避免闪回跳动");
+        upsert("", "手机A", "10.9.3.1", 1234, "phone", true);
+        assert_eq!(selected().len(), 1, "连续确认后恢复选中");
         reset();
     }
 
@@ -946,14 +1077,16 @@ mod tests {
         assert!(toggle_target(&a));
         assert_eq!(selected().len(), 1);
 
+        age_accepts_seen("10.9.9.2", ACCEPTS_MAX_HOLD + Duration::from_secs(1));
         upsert("", "手机A", "10.9.9.2", 1234, "phone", false);
-        assert!(selected().is_empty(), "关了分享立刻掉选");
+        assert!(selected().is_empty(), "持续关分享后掉选");
         assert_eq!(wanted().len(), 1, "意图要留着");
         assert!(!USER_CLEARED.load(Ordering::SeqCst), "关分享不是用户改主意");
 
         upsert("", "手机A", "10.9.9.2", 9999, "phone", true);
+        upsert("", "手机A", "10.9.9.2", 9999, "phone", true);
         let picks = selected();
-        assert_eq!(picks.len(), 1, "重开分享自动选回");
+        assert_eq!(picks.len(), 1, "重开分享连续确认后自动选回");
         assert_eq!(picks[0].port, 9999, "端口用最新的");
         reset();
     }
@@ -970,6 +1103,7 @@ mod tests {
         }
         assert_eq!(selected().len(), 2);
 
+        age_accepts_seen("10.9.9.3", ACCEPTS_MAX_HOLD + Duration::from_secs(1));
         upsert("", "手机A", "10.9.9.3", 1234, "phone", false);
         assert_eq!(
             selected().iter().map(|p| p.host.as_str()).collect::<Vec<_>>(),
@@ -1008,6 +1142,7 @@ mod tests {
             .find(|p| p.host == "10.9.9.7")
             .unwrap();
         toggle_target(&a);
+        age_accepts_seen("10.9.9.7", ACCEPTS_MAX_HOLD + Duration::from_secs(1));
         upsert("", "手机A", "10.9.9.7", 1234, "phone", false);
 
         assert_eq!(prune_offline(), 1, "关分享的设备也按离线清掉");
@@ -1356,6 +1491,26 @@ mod tests {
             vec!["10.66.0.6"]
         );
         assert!(v.revision >= before);
+        reset();
+    }
+
+    #[test]
+    fn explicit_offline_marks_peer_unaccepting_immediately() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        upsert("UDID-1", "PhoneA", "10.66.0.7", 4321, "phone", true);
+        let picked = snapshot()
+            .into_iter()
+            .find(|p| p.id == "UDID-1")
+            .expect("peer exists");
+        assert!(online(&picked));
+        mark_explicit_offline("UDID-1", "10.66.0.7");
+        let after = snapshot()
+            .into_iter()
+            .find(|p| p.id == "UDID-1")
+            .expect("peer still listed");
+        assert!(!after.accepts);
+        assert!(!online(&after));
         reset();
     }
 }

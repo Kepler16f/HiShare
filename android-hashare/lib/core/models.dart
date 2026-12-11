@@ -1,3 +1,139 @@
+enum LiquidGlassMode {
+  off,
+  standard,
+  ultra;
+
+  bool get enabled => this != LiquidGlassMode.off;
+
+  static LiquidGlassMode fromName(String raw) {
+    switch (raw.trim().toLowerCase()) {
+      case 'off':
+      case 'none':
+      case 'false':
+        return LiquidGlassMode.off;
+      case 'ultra':
+        return LiquidGlassMode.ultra;
+      case 'standard':
+      case 'true':
+      default:
+        return LiquidGlassMode.standard;
+    }
+  }
+}
+
+class SavedDevice {
+  final String id;
+  final String name;
+  final String originalName;
+  final String host;
+  final int port;
+  final String kind;
+  final bool customName;
+  final int savedAtMs;
+
+  const SavedDevice({
+    required this.id,
+    required this.name,
+    this.originalName = '',
+    required this.host,
+    required this.port,
+    required this.kind,
+    this.customName = false,
+    required this.savedAtMs,
+  });
+
+  factory SavedDevice.fromJson(Map<String, dynamic> j) {
+    final name = (j['name'] ?? '').toString().trim();
+    final orig = (j['originalName'] ?? '').toString().trim();
+    final custom = j['customName'] == true;
+    return SavedDevice(
+      id: (j['id'] ?? '').toString().trim(),
+      name: name,
+      originalName: orig.isNotEmpty ? orig : (custom ? '' : name),
+      host: (j['host'] ?? '').toString().trim(),
+      port: (j['port'] as num?)?.toInt() ?? 5684,
+      kind: (j['kind'] ?? 'unknown').toString(),
+      customName: custom,
+      savedAtMs: (j['savedAtMs'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'originalName': originalName,
+        'host': host,
+        'port': port,
+        'kind': kind,
+        'customName': customName,
+        'savedAtMs': savedAtMs,
+      };
+
+  SavedDevice copyWith({
+    String? id,
+    String? name,
+    String? originalName,
+    String? host,
+    int? port,
+    String? kind,
+    bool? customName,
+    int? savedAtMs,
+  }) {
+    return SavedDevice(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      originalName: originalName ?? this.originalName,
+      host: host ?? this.host,
+      port: port ?? this.port,
+      kind: kind ?? this.kind,
+      customName: customName ?? this.customName,
+      savedAtMs: savedAtMs ?? this.savedAtMs,
+    );
+  }
+
+  bool matchesExactId(PeerDevice peer) {
+    return id.isNotEmpty && peer.id.isNotEmpty && id == peer.id;
+  }
+
+  bool matchesName(PeerDevice peer) {
+    final peerName = peer.name.trim().toLowerCase();
+    if (peerName.isEmpty) return false;
+    final kindCompatible =
+        kind == 'unknown' || peer.kind == 'unknown' || kind == peer.kind;
+    if (!kindCompatible) return false;
+    final orig = originalName.trim().toLowerCase();
+    if (orig.isNotEmpty && orig == peerName) return true;
+    if (!customName) {
+      final n = name.trim().toLowerCase();
+      if (n.isNotEmpty && n == peerName) return true;
+    }
+    return false;
+  }
+
+  bool matchesHost(PeerDevice peer) {
+    return host.isNotEmpty && peer.host.isNotEmpty && host == peer.host;
+  }
+
+  bool matchesPeer(PeerDevice peer) {
+    return matchesExactId(peer) || matchesName(peer) || matchesHost(peer);
+  }
+
+  String get displayName => name.isNotEmpty ? name : host;
+
+  String get kindLabel {
+    switch (kind) {
+      case 'phone':
+        return '手机';
+      case 'tablet':
+        return '平板 / iPad';
+      case 'computer':
+        return '电脑 / HiShare';
+      default:
+        return '互传设备';
+    }
+  }
+}
+
 class PeerDevice {
   final String id;
   final String shortId;

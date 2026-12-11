@@ -10,22 +10,82 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
+import androidx.core.content.ContextCompat
 
 class ShareForegroundService : Service() {
 
     companion object {
         const val CHANNEL_ID = "hashare_service_channel"
         const val NOTIFICATION_ID = 5684
-        const val ACTION_START = "com.hashare.hashare.START"
-        const val ACTION_STOP = "com.hashare.hashare.STOP"
-        const val EXTRA_DEVICE_NAME = "device_name"
-        const val EXTRA_PORT = "port"
+        private const val ACTION_START = "com.hashare.hashare.START"
+        private const val ACTION_STOP = "com.hashare.hashare.STOP"
+        private const val START_TIMEOUT_MS = 20_000L
+
+        var isServiceRunning = false
+            private set
+        var isServiceRequested = false
+            private set
+        private var startPending = false
+        private var hasRequestedService = false
+        private var activeService: ShareForegroundService? = null
+
+        fun startForActivity(context: Context) {
+            if (!hasRequestedService) requestStart(context)
+        }
+
+        fun requestStart(context: Context): Boolean {
+            if (isServiceRequested) return true
+            if (!startPending) {
+                val intent = Intent(context, ShareForegroundService::class.java).setAction(ACTION_START)
+                try {
+                    ContextCompat.startForegroundService(context, intent)
+                } catch (_: RuntimeException) {
+                    return false
+                }
+                startPending = true
+            }
+            isServiceRequested = true
+            hasRequestedService = true
+            ShareTileService.requestSync(context)
+            return true
+        }
+
+        fun requestStop(): Boolean {
+            isServiceRequested = false
+            hasRequestedService = true
+            activeService?.stopSharing()
+            return true
+        }
+
+        fun reportCoreState(running: Boolean, deviceName: String, port: Int, error: Int) {
+            val service = activeService ?: return
+            if (!isServiceRequested) return
+            if (running) {
+                service.mainHandler.removeCallbacks(service.startTimedOut)
+                isServiceRunning = true
+                service.getSystemService(NotificationManager::class.java)
+                    .notify(NOTIFICATION_ID, service.buildNotification(deviceName, port))
+                ShareTileService.requestSync(service)
+            } else if (error != 0) {
+                ShareEngine.platform.postTransferNotification("启动互传失败", "错误码 $error", true, "")
+                requestStop()
+            }
+        }
     }
 
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val startTimedOut = Runnable {
+        if (activeService === this && isServiceRequested && !isServiceRunning) {
+            ShareEngine.platform.postTransferNotification("启动互传失败", "服务启动超时", true, "")
+            requestStop()
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -36,32 +96,69 @@ class ShareForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            releaseLocks()
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            requestStop()
             stopSelf()
             return START_NOT_STICKY
         }
 
-        val deviceName = intent?.getStringExtra(EXTRA_DEVICE_NAME) ?: Build.MODEL
-        val port = intent?.getIntExtra(EXTRA_PORT, 5684) ?: 5684
-
+        startPending = false
+        if (intent == null && !hasRequestedService) {
+            isServiceRequested = true
+            hasRequestedService = true
+        }
+        activeService = this
+        val notification = buildNotification()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (_: RuntimeException) {
+            requestStop()
+            return START_NOT_STICKY
+        }
+        if (!isServiceRequested) {
+            stopSharing()
+            return START_NOT_STICKY
+        }
         acquireLocks()
-        val notification = buildNotification(deviceName, port)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            ShareEngine.get(this)
+            ShareEngine.setCoreEnabled(true)
+            mainHandler.postDelayed(startTimedOut, START_TIMEOUT_MS)
+        } catch (_: RuntimeException) {
+            requestStop()
+            return START_NOT_STICKY
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(startTimedOut)
+        if (activeService === this) {
+            activeService = null
+            isServiceRunning = false
+            if (!startPending) isServiceRequested = false
+            ShareEngine.setCoreEnabled(false)
+            ShareTileService.requestSync(this)
+        }
         releaseLocks()
         super.onDestroy()
+    }
+
+    private fun stopSharing() {
+        mainHandler.removeCallbacks(startTimedOut)
+        isServiceRunning = false
+        ShareEngine.setCoreEnabled(false)
+        releaseLocks()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        ShareTileService.requestSync(this)
+        stopSelf()
     }
 
     private fun acquireLocks() {
@@ -116,7 +213,7 @@ class ShareForegroundService : Service() {
         manager.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(deviceName: String, port: Int): Notification {
+    private fun buildNotification(deviceName: String? = null, port: Int = 0): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -127,11 +224,28 @@ class ShareForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val stopIntent = Intent(this, ShareForegroundService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPi = PendingIntent.getService(
+            this,
+            1,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val stopAction = Notification.Action.Builder(
+            null,
+            "关闭互传",
+            stopPi
+        ).build()
+
         return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("hAshare 正在运行")
-            .setContentText("设备名：$deviceName · 端口 $port 等待互传")
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(if (deviceName == null) "hAshare 正在启动" else "hAshare 正在运行")
+            .setContentText(deviceName?.let { "设备名：$it · 端口 $port 等待互传" })
+            .setSmallIcon(R.drawable.ic_qs_hashare)
             .setContentIntent(pi)
+            .addAction(stopAction)
             .setOngoing(true)
             .build()
     }

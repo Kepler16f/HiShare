@@ -125,12 +125,23 @@ impl Channel {
         let sock: std::net::SocketAddr = addr
             .parse()
             .map_err(|_| Error::Argument)?;
-        let stream = TcpStream::connect_timeout(&sock, timeout).map_err(|e| {
-            let msg = format!("连不上 {ip}:{port}：{}", friendly_io(&e));
+        #[cfg(windows)]
+        let bypass_stream = match sock {
+            std::net::SocketAddr::V4(v4) => crate::net::connect_tcp_bypass_vpn(v4, timeout),
+            _ => None,
+        };
+        #[cfg(not(windows))]
+        let bypass_stream: Option<TcpStream> = None;
 
-            crate::trace::channel_fail(ip, port, &msg);
-            Error::Network(msg)
-        })?;
+        let stream = match bypass_stream {
+            Some(s) => s,
+            None => TcpStream::connect_timeout(&sock, timeout).map_err(|e| {
+                let msg = format!("连不上 {ip}:{port}：{}", friendly_io(&e));
+
+                crate::trace::channel_fail(ip, port, &msg);
+                Error::Network(msg)
+            })?,
+        };
         tune_socket(&stream);
         Ok(Self {
             stream,

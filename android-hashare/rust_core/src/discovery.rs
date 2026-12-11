@@ -33,6 +33,7 @@ pub struct Peer {
     pub last_seen: Instant,
 
     pub accepts: bool,
+    pub explicit_off: bool,
 }
 
 pub fn is_discovery_packet(data: &[u8]) -> bool {
@@ -100,6 +101,37 @@ pub fn discovery_beacon(local_ip: &str, port: u16, identity: &str, name: &str, d
     }
     out.extend_from_slice(json.as_bytes());
     crate::trace::discovery_build(local_ip, port, name, DEVICE_TYPE_PC);
+    out
+}
+
+/// Builds a goodbye discovery packet signaling that local sharing has been turned off.
+pub fn discovery_goodbye(local_ip: &str, port: u16, identity: &str, name: &str) -> Vec<u8> {
+    let seq_no = (rand::random::<u16>()) as u32;
+    let device_id = format!(r#"{{"UDID":"{identity}"}}"#);
+    let json = format!(
+        concat!(
+            r#"{{"deviceId":{},"devicename":{},"type":{},"hicomversion":"","mode":10,"#,
+            r#""deviceHash":"","serviceData":"port:{},","extendServiceData":"osType:2,nbVer:9,shareOff:1","#,
+            r#""wlanIp":"{}","capabilityBitmap":[0],"bType":5,"seqNo":{}}}"#
+        ),
+        json_string(&device_id),
+        json_string(crate::clip_chars(name, 60)),
+        DEVICE_TYPE_PC,
+        port,
+        local_ip,
+        seq_no
+    );
+
+    let mut out = Vec::with_capacity(32 + json.len());
+    let mut token = [0u8; 4];
+    rand::rngs::OsRng.fill_bytes(&mut token);
+    out.extend_from_slice(&[0x42, 0x02]);
+    out.extend_from_slice(&token);
+    out.extend_from_slice(&[0xBD, 0x02]);
+    out.extend_from_slice(b"device_discover");
+    out.extend_from_slice(&[0x11, 0x32]);
+    out.push(0xFF);
+    out.extend_from_slice(json.as_bytes());
     out
 }
 
@@ -228,6 +260,9 @@ pub fn parse_discovery_beacon(
     lans: &[crate::net::Nic],
 ) -> Result<(Peer, bool, [u8; 2])> {
     let src: Ipv4Addr = host.parse().map_err(|_| Error::Format)?;
+    if crate::net::is_fake_tun_ip(src) {
+        return Err(Error::Protocol("忽略虚拟 VPN / Fake-IP 地址".into()));
+    }
     if lans.iter().any(|nic| nic.ip == src) {
         return Err(Error::Protocol("本机自己的广播".into()));
     }
@@ -237,7 +272,8 @@ pub fn parse_discovery_beacon(
             .iter()
             .any(|nic| crate::net::same_campus_class(nic.ip, src))
             || crate::net::is_private_lan(src));
-    if !in_local_lan && !in_campus_lan {
+    let explicitly_allowed = crate::net::is_peer_ip_allowed(src);
+    if !in_local_lan && !in_campus_lan && !explicitly_allowed {
         return Err(Error::Protocol("源地址不在本网段".into()));
     }
     if data.len() < 4 || data[0] >> 6 != 1 || (data[0] & 0x0F) > 8 {
@@ -268,8 +304,16 @@ pub fn parse_discovery_beacon(
     let value: Value = serde_json::from_slice(payload).map_err(|_| Error::Format)?;
     let obj = value.as_object().ok_or(Error::Format)?;
 
-    if obj.get("wlanIp").and_then(|v| v.as_str()) != Some(host) {
-        return Err(Error::Protocol("广播地址与源 IP 不一致".into()));
+    let wlan_ip = obj.get("wlanIp").and_then(|v| v.as_str()).unwrap_or("");
+    if wlan_ip != host {
+        // Multi-NIC / VPN / cross-subnet peers (e.g. Windows HiShare with virtual adapters)
+        // may embed another local adapter IP in `wlanIp`; when cross-subnet or explicitly probed,
+        // trust the real UDP source IP `host` as long as `wlanIp` is a valid IPv4 address.
+        let cross_ok =
+            (in_campus_lan || explicitly_allowed) && wlan_ip.parse::<Ipv4Addr>().is_ok();
+        if !cross_ok {
+            return Err(Error::Protocol("广播地址与源 IP 不一致".into()));
+        }
     }
     if obj.get("bType").and_then(|v| v.as_u64()) != Some(5) {
         return Err(Error::Format);
@@ -291,7 +335,14 @@ pub fn parse_discovery_beacon(
         _ => "unknown",
     };
 
-    let accepts = first_cap & SHARE_CAPABILITY_BIT != 0;
+    let extend = obj
+        .get("extendServiceData")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let explicit_off = extend
+        .split(',')
+        .any(|item| item.trim().eq_ignore_ascii_case("shareOff:1"));
+    let accepts = !explicit_off && (first_cap & SHARE_CAPABILITY_BIT != 0);
 
     let service = obj.get("serviceData").and_then(|v| v.as_str()).unwrap_or("");
     let port = service
@@ -318,6 +369,7 @@ pub fn parse_discovery_beacon(
         kind: kind.to_string(),
         last_seen: Instant::now(),
         accepts,
+        explicit_off,
     };
 
     let confirmable = message_type == 0;
@@ -451,7 +503,21 @@ impl DiscoverySocket {
             .set_read_timeout(Some(Duration::from_millis(120)))
             .map_err(|e| Error::Io(e.to_string()))?;
         if !shared_fallback {
-            let _ = socket.join_multicast_v4(&MULTICAST, &Ipv4Addr::UNSPECIFIED);
+            #[cfg(windows)]
+            {
+                let lans = crate::net::lans();
+                if lans.is_empty() {
+                    let _ = socket.join_multicast_v4(&MULTICAST, &Ipv4Addr::UNSPECIFIED);
+                } else {
+                    for nic in &lans {
+                        let _ = socket.join_multicast_v4(&MULTICAST, &nic.ip);
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = socket.join_multicast_v4(&MULTICAST, &Ipv4Addr::UNSPECIFIED);
+            }
         }
         Ok(Self {
             socket,
@@ -462,9 +528,16 @@ impl DiscoverySocket {
     }
 
     pub fn send(&self, dst: Ipv4Addr, data: &[u8]) -> Result<()> {
+        self.send_to_port(dst, self.target_port, data)
+    }
+
+    pub fn send_to_port(&self, dst: Ipv4Addr, port: u16, data: &[u8]) -> Result<()> {
+        let p = if port == 0 { self.target_port } else { port };
+        #[cfg(windows)]
+        crate::net::bind_udp_to_physical_if(&self.socket, dst);
         self.socket
-            .send_to(data, SocketAddr::new(IpAddr::V4(dst), self.target_port))
-            .map_err(|e| Error::Io(format!("发送到 {dst} 失败: {e}")))?;
+            .send_to(data, SocketAddr::new(IpAddr::V4(dst), p))
+            .map_err(|e| Error::Io(format!("发送到 {dst}:{p} 失败: {e}")))?;
         crate::trace::discovery_tx(&dst.to_string(), data);
         Ok(())
     }
@@ -486,21 +559,37 @@ impl DiscoverySocket {
         self.send(unicast_target(target)?, data)
     }
 
+    pub fn transmit_port(&self, target: &str, port: u16, data: &[u8]) -> Result<()> {
+        self.send_to_port(unicast_target(target)?, port, data)
+    }
+
     pub fn recv(&self) -> Option<(String, Vec<u8>)> {
+        self.recv_with_port().map(|(h, _, d)| (h, d))
+    }
+
+    pub fn recv_with_port(&self) -> Option<(String, u16, Vec<u8>)> {
         let mut buf = vec![0u8; 8192];
         match self.socket.recv_from(&mut buf) {
             Ok((n, addr)) => {
                 buf.truncate(n);
-                crate::trace::discovery_rx_raw(&addr.ip().to_string(), &buf);
-                Some((addr.ip().to_string(), buf))
+                let host = addr.ip().to_string();
+                crate::trace::discovery_rx_raw(&host, &buf);
+                Some((host, addr.port(), buf))
             }
             Err(_) => None,
         }
     }
 
     pub fn recv_batch(&self, max: usize) -> Vec<(String, Vec<u8>)> {
+        self.recv_batch_with_port(max)
+            .into_iter()
+            .map(|(h, _, d)| (h, d))
+            .collect()
+    }
+
+    pub fn recv_batch_with_port(&self, max: usize) -> Vec<(String, u16, Vec<u8>)> {
         let mut out = Vec::new();
-        let Some(first) = self.recv() else {
+        let Some(first) = self.recv_with_port() else {
             return out;
         };
         out.push(first);
@@ -515,7 +604,7 @@ impl DiscoverySocket {
                         buf.truncate(n);
                         let host = addr.ip().to_string();
                         crate::trace::discovery_rx_raw(&host, &buf);
-                        out.push((host, buf));
+                        out.push((host, addr.port(), buf));
                     }
                     Err(_) => break,
                 }
@@ -630,5 +719,15 @@ mod tests {
         let pkt = discovery_beacon(ip, 41234, "AABB", "nova", false);
         let err = parse_discovery_beacon(&pkt, ip, &lans()).unwrap_err();
         assert!(err.to_string().contains("网段"), "{err}");
+    }
+
+    #[test]
+    fn goodbye_packet_sets_explicit_off_and_not_accepting() {
+        let ip = "192.168.123.7";
+        let pkt = discovery_goodbye(ip, 41234, "UDID-BYE", "PhoneBye");
+        let (peer, _, _) = parse_discovery_beacon(&pkt, ip, &lans()).expect("goodbye parses");
+        assert!(peer.explicit_off);
+        assert!(!peer.accepts);
+        assert_eq!(peer.id, "UDID-BYE");
     }
 }

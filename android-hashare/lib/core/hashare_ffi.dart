@@ -72,6 +72,7 @@ class HaShareFfi {
   late final _NoArgDart _triggerScan;
   late final _IntArgDart _setCampusMode;
   late final _StrArgDart _probeIp;
+  _StrArgDart? _pingIp;
   late final _StrArgDart _removeProbeIp;
   late final _StrArgDart _removeProbeSubnet;
   late final _StrArgDart _startDeepScan;
@@ -117,6 +118,12 @@ class HaShareFfi {
         .lookupFunction<_IntArgNative, _IntArgDart>('hashare_set_campus_mode');
     _probeIp =
         _lib.lookupFunction<_StrArgNative, _StrArgDart>('hashare_probe_ip');
+    try {
+      _pingIp =
+          _lib.lookupFunction<_StrArgNative, _StrArgDart>('hashare_ping_ip');
+    } catch (_) {
+      _pingIp = null;
+    }
     _removeProbeIp = _lib
         .lookupFunction<_StrArgNative, _StrArgDart>('hashare_remove_probe_ip');
     _removeProbeSubnet = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
@@ -220,6 +227,17 @@ class HaShareFfi {
     }
   }
 
+  int pingIp(String ip) {
+    final fn = _pingIp;
+    if (fn == null) return 0;
+    final p = ip.toNativeUtf8();
+    try {
+      return fn(p);
+    } finally {
+      calloc.free(p);
+    }
+  }
+
   int removeProbeIp(String ip) {
     final p = ip.toNativeUtf8();
     try {
@@ -287,8 +305,10 @@ class HaShareFfi {
     }
   }
 
+  String pollStateRaw() => _consumeString(_pollState());
+
   EngineSnapshot pollState() {
-    final raw = _consumeString(_pollState());
+    final raw = pollStateRaw();
     final map = jsonDecode(raw) as Map<String, dynamic>;
     return EngineSnapshot.fromJson(map);
   }

@@ -92,15 +92,8 @@ pub(super) fn deliver(raw: &[u8], overflow: bool, received: u64) -> ClipInfo {
     }
 }
 
-#[cfg(windows)]
-fn copy_to_clipboard(text: &str) -> Result<(), String> {
-    crate::clipboard::write_text(text)
-}
-
-#[cfg(not(windows))]
 static PENDING_CLIPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-#[cfg(not(windows))]
 pub fn take_pending_clips() -> Vec<String> {
     if let Ok(mut guard) = PENDING_CLIPS.lock() {
         std::mem::take(&mut *guard)
@@ -109,7 +102,6 @@ pub fn take_pending_clips() -> Vec<String> {
     }
 }
 
-#[cfg(not(windows))]
 fn copy_to_clipboard(text: &str) -> Result<(), String> {
     if let Ok(mut guard) = PENDING_CLIPS.lock() {
         guard.push(text.to_string());

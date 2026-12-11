@@ -268,7 +268,7 @@ pub(super) fn send_once(
 
         do_handshake(peer_ip, peer_port, log)?
     };
-    let cross_campus = crate::net::campus_mode() && crate::net::is_cross_subnet(&local, peer_ip);
+    let cross_campus = crate::net::is_cross_subnet(&local, peer_ip);
     let net_local = if cross_campus {
         crate::net::same_subnet_alias(&local, peer_ip)
     } else {

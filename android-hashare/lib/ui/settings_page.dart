@@ -1,6 +1,9 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
 import '../core/app_controller.dart';
+import '../core/models.dart';
 import 'liquid_glass.dart';
 
 class SettingsPage extends StatelessWidget {
@@ -8,6 +11,7 @@ class SettingsPage extends StatelessWidget {
   final bool useTwoColumn;
   final bool hasBottomBar;
   final double hingeGap;
+  final bool compact;
 
   const SettingsPage({
     super.key,
@@ -15,13 +19,16 @@ class SettingsPage extends StatelessWidget {
     required this.useTwoColumn,
     required this.hasBottomBar,
     this.hingeGap = 16,
+    this.compact = false,
   });
 
   Future<void> _editPorts(BuildContext context) async {
-    final tcpCtrl =
-        TextEditingController(text: controller.configuredTcpPort.toString());
-    final udpCtrl =
-        TextEditingController(text: controller.configuredUdpPort.toString());
+    final tcpCtrl = TextEditingController(
+      text: controller.configuredTcpPort.toString(),
+    );
+    final udpCtrl = TextEditingController(
+      text: controller.configuredUdpPort.toString(),
+    );
     final res = await showDialog<(int, int)>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -34,7 +41,8 @@ class SettingsPage extends StatelessWidget {
               Text(
                 '• TCP 传输端口可自由修改（1024–65535），不影响与华为分享 / 鸿蒙 / HiShare 互通。\n'
                 '• UDP 发现端口默认 5684（华为分享协议固定使用 5684）；若被荣耀/华为系统分享占用，hAshare 会自动复用或切入兼容模式，仅在私有 hAshare 互通避冲突时建议更改。',
-                style: Theme.of(ctx).textTheme.bodySmall?.copyWith(height: 1.45),
+                style: Theme.of(ctx).textTheme.bodySmall
+                    ?.copyWith(height: 1.45),
               ),
               const SizedBox(height: 14),
               TextField(
@@ -116,11 +124,16 @@ class SettingsPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final bottomPad = hasBottomBar ? 112.0 : 24.0;
+    final bottomPad = hasBottomBar ? 104.0 : (compact ? 12.0 : 24.0);
 
     if (useTwoColumn) {
       return Padding(
-        padding: EdgeInsets.fromLTRB(hasBottomBar ? 16 : 8, 8, 16, 0),
+        padding: EdgeInsets.fromLTRB(
+          hasBottomBar ? 20 : 8,
+          compact ? 2 : 8,
+          20,
+          0,
+        ),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -128,6 +141,8 @@ class SettingsPage extends StatelessWidget {
               child: ListView(
                 padding: EdgeInsets.only(bottom: bottomPad),
                 children: [
+                  _buildAppearanceSection(context),
+                  const SizedBox(height: 14),
                   _buildGeneralSection(context),
                   const SizedBox(height: 14),
                   _buildAdvancedSection(context),
@@ -138,9 +153,7 @@ class SettingsPage extends StatelessWidget {
             Expanded(
               child: ListView(
                 padding: EdgeInsets.only(bottom: bottomPad),
-                children: [
-                  _buildAboutSection(context),
-                ],
+                children: [_buildAboutSection(context)],
               ),
             ),
           ],
@@ -152,8 +165,10 @@ class SettingsPage extends StatelessWidget {
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 680),
         child: ListView(
-          padding: EdgeInsets.fromLTRB(16, 8, 16, bottomPad),
+          padding: EdgeInsets.fromLTRB(20, 8, 20, bottomPad),
           children: [
+            _buildAppearanceSection(context),
+            const SizedBox(height: 14),
             _buildGeneralSection(context),
             const SizedBox(height: 14),
             _buildAdvancedSection(context),
@@ -162,6 +177,134 @@ class SettingsPage extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildAppearanceSection(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final glassMode = controller.liquidGlassMode;
+    final glassOn = glassMode.enabled;
+
+    return _sectionCard(
+      context,
+      title: '外观与显示',
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    Icons.dark_mode_outlined,
+                    size: 22,
+                    color: cs.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: 14),
+                  const Expanded(
+                    child: Text(
+                      '深色模式',
+                      style: TextStyle(
+                        fontSize: 15.5,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              SizedBox(
+                width: double.infinity,
+                child: SegmentedButton<ThemeMode>(
+                  showSelectedIcon: false,
+                  segments: const [
+                    ButtonSegment<ThemeMode>(
+                      value: ThemeMode.system,
+                      icon: Icon(Icons.brightness_auto_rounded, size: 16),
+                      label: Text('跟随系统'),
+                    ),
+                    ButtonSegment<ThemeMode>(
+                      value: ThemeMode.light,
+                      icon: Icon(Icons.light_mode_rounded, size: 16),
+                      label: Text('浅色'),
+                    ),
+                    ButtonSegment<ThemeMode>(
+                      value: ThemeMode.dark,
+                      icon: Icon(Icons.dark_mode_rounded, size: 16),
+                      label: Text('深色'),
+                    ),
+                  ],
+                  selected: {controller.themeMode},
+                  onSelectionChanged: (set) {
+                    if (set.isNotEmpty) {
+                      controller.setThemeMode(set.first);
+                    }
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+        const Divider(height: 1),
+        SwitchListTile(
+          secondary: const Icon(Icons.blur_on_rounded),
+          title: const Text('液态玻璃效果'),
+          subtitle: const Text('参考 FlClash 折射高光玻璃卡片与悬浮导航栏；关闭可切换为纯色极简'),
+          value: glassOn,
+          onChanged: controller.setLiquidGlassEnabled,
+        ),
+        AnimatedSize(
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+          child: glassOn
+              ? Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+                  child: Row(
+                    children: [
+                      const SizedBox(width: 36),
+                      Text(
+                        '玻璃质感',
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: SegmentedButton<LiquidGlassMode>(
+                          showSelectedIcon: false,
+                          style: SegmentedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                          ),
+                          segments: const [
+                            ButtonSegment<LiquidGlassMode>(
+                              value: LiquidGlassMode.standard,
+                              label: Text('标准'),
+                            ),
+                            ButtonSegment<LiquidGlassMode>(
+                              value: LiquidGlassMode.ultra,
+                              label: Text('通透'),
+                            ),
+                          ],
+                          selected: {
+                            glassMode == LiquidGlassMode.ultra
+                                ? LiquidGlassMode.ultra
+                                : LiquidGlassMode.standard,
+                          },
+                          onSelectionChanged: (set) {
+                            if (set.isNotEmpty) {
+                              controller.setLiquidGlassMode(set.first);
+                            }
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              : const SizedBox.shrink(),
+        ),
+      ],
     );
   }
 
@@ -198,6 +341,12 @@ class SettingsPage extends StatelessWidget {
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
+              if (Platform.isWindows)
+                IconButton(
+                  tooltip: '在资源管理器中打开',
+                  onPressed: controller.openReceiveFolder,
+                  icon: const Icon(Icons.folder_open_rounded, size: 20),
+                ),
               if (controller.hasCustomSaveDir)
                 TextButton(
                   onPressed: controller.resetSaveDirectory,
@@ -208,6 +357,47 @@ class SettingsPage extends StatelessWidget {
           ),
           onTap: controller.pickSaveDirectory,
         ),
+        if (Platform.isAndroid) ...[
+          const Divider(height: 1),
+          ListTile(
+            leading: const Icon(Icons.dashboard_customize_outlined),
+            title: const Text('下拉快捷开关'),
+            subtitle: const Text('添加到系统下拉控制中心，随时一键开启或关闭互传'),
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: controller.requestAddQuickTile,
+          ),
+        ],
+        if (Platform.isWindows) ...[
+          const Divider(height: 1),
+          SwitchListTile(
+            secondary: const Icon(Icons.power_settings_new_rounded),
+            title: const Text('开机自动启动'),
+            subtitle: const Text('登录 Windows 时静默启动并驻留系统托盘'),
+            value: controller.autostart,
+            onChanged: controller.setAutostart,
+          ),
+          const Divider(height: 1),
+          SwitchListTile(
+            secondary: const Icon(Icons.picture_in_picture_alt_outlined),
+            title: const Text('关闭窗口时最小化到托盘'),
+            subtitle: const Text('保持后台监听，随时接收手机和平板发来的文件'),
+            value: controller.minimizeToTray,
+            onChanged: controller.setMinimizeToTray,
+          ),
+          const Divider(height: 1),
+          ListTile(
+            leading: Icon(
+              Icons.exit_to_app_rounded,
+              color: Theme.of(context).colorScheme.error,
+            ),
+            title: Text(
+              '退出 hAshare',
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+            subtitle: const Text('停止后台监听并彻底关闭程序'),
+            onTap: controller.exitDesktopApp,
+          ),
+        ],
       ],
     );
   }
@@ -237,9 +427,7 @@ class SettingsPage extends StatelessWidget {
             SwitchListTile(
               secondary: const Icon(Icons.school_outlined),
               title: const Text('校园网跨网段支持'),
-              subtitle: const Text(
-                '默认关闭。开启后支持跨网段搜索、IP 单播探测及跨子网传输协商',
-              ),
+              subtitle: const Text('默认关闭。开启后支持跨网段搜索、IP 单播探测及跨子网传输协商'),
               value: snap.campusMode,
               onChanged: controller.setCampusMode,
             ),
@@ -268,7 +456,9 @@ class SettingsPage extends StatelessWidget {
                             label: Text(
                               sub,
                               style: const TextStyle(
-                                  fontSize: 12, fontFamily: 'monospace'),
+                                fontSize: 12,
+                                fontFamily: 'monospace',
+                              ),
                             ),
                             onDeleted: () => controller.removeProbeSubnet(sub),
                           ),
@@ -303,7 +493,9 @@ class SettingsPage extends StatelessWidget {
                             label: Text(
                               ip,
                               style: const TextStyle(
-                                  fontSize: 12, fontFamily: 'monospace'),
+                                fontSize: 12,
+                                fontFamily: 'monospace',
+                              ),
                             ),
                             onDeleted: () => controller.removeProbeIp(ip),
                           ),
@@ -342,8 +534,8 @@ class SettingsPage extends StatelessWidget {
                 nics.isEmpty
                     ? '未检测到活动 Wi-Fi / 局域网 IPv4'
                     : nics
-                        .map((n) => '${n['name']}: ${n['ip']} / ${n['mask']}')
-                        .join('\n'),
+                          .map((n) => '${n['name']}: ${n['ip']} / ${n['mask']}')
+                          .join('\n'),
                 style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
               ),
               trailing: IconButton(
@@ -461,7 +653,9 @@ class SettingsPage extends StatelessWidget {
         Padding(
           padding: const EdgeInsets.all(14),
           child: Text(
-            '核心协议移植自上游开源项目 HiShare（Copyright (c) 2026 LCH · github.com/SoulLinkIly/HiShare），遵循 PolyForm Noncommercial 1.0.0 许可协议，仅供个人及非商业用途。',
+            Platform.isWindows
+                ? '核心协议移植自上游开源项目 HiShare（Copyright (c) 2026 LCH · github.com/SoulLinkIly/HiShare），遵循 PolyForm Noncommercial 1.0.0 许可协议；桌面端内置开源字体 Noto Sans SC（SIL OFL 1.1），仅供个人及非商业用途。'
+                : '核心协议移植自上游开源项目 HiShare（Copyright (c) 2026 LCH · github.com/SoulLinkIly/HiShare），遵循 PolyForm Noncommercial 1.0.0 许可协议，仅供个人及非商业用途。',
             style: TextStyle(
               fontSize: 11.5,
               color: cs.onSurfaceVariant,
@@ -487,15 +681,13 @@ class SettingsPage extends StatelessWidget {
           child: Text(
             title,
             style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                  color: cs.primary,
-                  fontWeight: FontWeight.w700,
-                ),
+              color: cs.onSurfaceVariant,
+              fontWeight: FontWeight.w600,
+              letterSpacing: 0.3,
+            ),
           ),
         ),
-        LiquidGlassCard(
-          borderRadius: 22,
-          child: Column(children: children),
-        ),
+        LiquidGlassCard(borderRadius: 22, child: Column(children: children)),
       ],
     );
   }

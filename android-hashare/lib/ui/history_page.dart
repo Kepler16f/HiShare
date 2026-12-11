@@ -9,6 +9,7 @@ class HistoryPage extends StatelessWidget {
   final bool useTwoColumn;
   final bool hasBottomBar;
   final double hingeGap;
+  final bool compact;
 
   const HistoryPage({
     super.key,
@@ -16,13 +17,14 @@ class HistoryPage extends StatelessWidget {
     required this.useTwoColumn,
     required this.hasBottomBar,
     this.hingeGap = 16,
+    this.compact = false,
   });
 
   String _resolvePeerName(String rawPeer) {
     final trimmed = rawPeer.trim();
     if (trimmed.isEmpty) return '未知设备';
-    final cleanHost = trimmed.contains(':') &&
-            RegExp(r':\d+$').hasMatch(trimmed)
+    final cleanHost =
+        trimmed.contains(':') && RegExp(r':\d+$').hasMatch(trimmed)
         ? trimmed.substring(0, trimmed.lastIndexOf(':'))
         : trimmed;
     for (final p in controller.snapshot.peers) {
@@ -59,11 +61,55 @@ class HistoryPage extends StatelessWidget {
     final recent = controller.recentSaved;
     final items = controller.history;
 
-    final bottomPad = hasBottomBar ? 112.0 : 24.0;
+    final bottomPad = hasBottomBar ? 104.0 : (compact ? 12.0 : 24.0);
+
+    // 横屏双栏且没有“本次已接收”时：记录列表拆成两列，避免大片空白
+    if (useTwoColumn && recent.isEmpty && items.length > 1) {
+      final left = <HistoryRecord>[];
+      final right = <HistoryRecord>[];
+      for (var i = 0; i < items.length; i++) {
+        (i.isEven ? left : right).add(items[i]);
+      }
+      return RefreshIndicator(
+        onRefresh: () async => controller.refreshHistory(),
+        child: ListView(
+          padding: EdgeInsets.fromLTRB(
+            hasBottomBar ? 20 : 8,
+            compact ? 2 : 8,
+            20,
+            bottomPad,
+          ),
+          children: [
+            ..._buildLogsHeader(context, items),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Column(
+                    children: [for (final rec in left) _historyItem(rec)],
+                  ),
+                ),
+                SizedBox(width: hingeGap),
+                Expanded(
+                  child: Column(
+                    children: [for (final rec in right) _historyItem(rec)],
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+    }
 
     if (useTwoColumn && recent.isNotEmpty) {
       return Padding(
-        padding: EdgeInsets.fromLTRB(hasBottomBar ? 16 : 8, 8, 16, 0),
+        padding: EdgeInsets.fromLTRB(
+          hasBottomBar ? 20 : 8,
+          compact ? 2 : 8,
+          20,
+          0,
+        ),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -96,7 +142,7 @@ class HistoryPage extends StatelessWidget {
         child: RefreshIndicator(
           onRefresh: () async => controller.refreshHistory(),
           child: ListView(
-            padding: EdgeInsets.fromLTRB(16, 8, 16, bottomPad),
+            padding: EdgeInsets.fromLTRB(20, 8, 20, bottomPad),
             children: [
               if (recent.isNotEmpty) ...[
                 ..._buildRecentSection(context, recent),
@@ -122,9 +168,8 @@ class HistoryPage extends StatelessWidget {
           const SizedBox(width: 8),
           Text(
             '本次已接收文件（点击打开）',
-            style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w700,
-                ),
+            style: Theme.of(context).textTheme.titleMedium
+                ?.copyWith(fontWeight: FontWeight.w700),
           ),
         ],
       ),
@@ -148,7 +193,9 @@ class HistoryPage extends StatelessWidget {
               style: const TextStyle(fontWeight: FontWeight.w600),
             ),
             subtitle: Text(
-              '已保存到 ${f.exportedLabel}',
+              f.exportedLabel == null
+                  ? '未导出到接收目录'
+                  : '已保存到 ${f.exportedLabel}',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(fontSize: 12),
@@ -162,7 +209,14 @@ class HistoryPage extends StatelessWidget {
     ];
   }
 
-  List<Widget> _buildLogsSection(
+  Widget _historyItem(HistoryRecord rec) => Padding(
+    padding: const EdgeInsets.only(bottom: 10),
+    child: FadeSlideIn(
+      child: _HistoryCard(rec: rec, deviceName: _resolvePeerName(rec.peer)),
+    ),
+  );
+
+  List<Widget> _buildLogsHeader(
     BuildContext context,
     List<HistoryRecord> items,
   ) {
@@ -175,9 +229,7 @@ class HistoryPage extends StatelessWidget {
           Expanded(
             child: Text(
               '全部传输记录 (${items.length})',
-              style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
+              style: Theme.of(context).textTheme.titleMedium,
             ),
           ),
           if (items.isNotEmpty)
@@ -188,6 +240,16 @@ class HistoryPage extends StatelessWidget {
         ],
       ),
       const SizedBox(height: 8),
+    ];
+  }
+
+  List<Widget> _buildLogsSection(
+    BuildContext context,
+    List<HistoryRecord> items,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    return [
+      ..._buildLogsHeader(context, items),
       if (items.isEmpty)
         LiquidGlassCard(
           borderRadius: 22,
@@ -198,21 +260,14 @@ class HistoryPage extends StatelessWidget {
               const SizedBox(height: 10),
               Text(
                 '还没有传输记录',
-                style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      color: cs.onSurfaceVariant,
-                    ),
+                style: Theme.of(context).textTheme.titleSmall
+                    ?.copyWith(color: cs.onSurfaceVariant),
               ),
             ],
           ),
         )
       else
-        for (final rec in items) ...[
-          _HistoryCard(
-            rec: rec,
-            deviceName: _resolvePeerName(rec.peer),
-          ),
-          const SizedBox(height: 10),
-        ],
+        for (final rec in items) _historyItem(rec),
     ];
   }
 }
@@ -256,10 +311,7 @@ class _HistoryCard extends StatelessWidget {
                 ),
               ),
               Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 8,
-                  vertical: 2,
-                ),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                 decoration: BoxDecoration(
                   color: badgeColor.withValues(alpha: 0.14),
                   borderRadius: BorderRadius.circular(999),
