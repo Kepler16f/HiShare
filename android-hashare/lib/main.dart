@@ -273,6 +273,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     _controller.onEventToast = _onEventToast;
     _controller.onUpdateAvailable = _showUpdateDialog;
     _controller.onBannerMessage = _showBanner;
+    _controller.onSharedFileImport = () {
+      if (mounted && _tabIndex != 0) setState(() => _tabIndex = 0);
+    };
     WidgetsBinding.instance.addPostFrameCallback((_) => _onStateChanged());
   }
 
@@ -287,12 +290,13 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
   }
 
-  void _showBanner(String msg, bool isError) {
+  void _showBanner(String msg, bool isError, {SnackBarAction? action}) {
     if (!mounted) return;
     final cs = Theme.of(context).colorScheme;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         behavior: SnackBarBehavior.floating,
+        action: action,
         backgroundColor: isError ? cs.errorContainer : null,
         content: Text(
           msg,
@@ -302,9 +306,24 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     );
   }
 
-  void _onEventToast(CoreEvent ev) {
+  void _onEventToast(CoreEvent ev, String? receiveFolderUri) {
+    if (Platform.isAndroid &&
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      return;
+    }
     final isErr = ev.kind.endsWith('_err');
-    _showBanner('${ev.title}：${ev.body}', isErr);
+    _showBanner(
+      '${ev.title}：${ev.body}',
+      isErr,
+      action: receiveFolderUri == null
+          ? null
+          : SnackBarAction(
+              label: '打开保存位置',
+              onPressed: () => _controller.openAndroidReceiveLocation(
+                receiveFolderUri,
+              ),
+            ),
+    );
   }
 
   Future<void> _showUpdateDialog(UpdateCheckResult update) async {

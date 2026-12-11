@@ -341,9 +341,9 @@ class SettingsPage extends StatelessWidget {
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (Platform.isWindows)
+              if (Platform.isWindows || Platform.isAndroid)
                 IconButton(
-                  tooltip: '在资源管理器中打开',
+                  tooltip: '打开保存位置',
                   onPressed: controller.openReceiveFolder,
                   icon: const Icon(Icons.folder_open_rounded, size: 20),
                 ),
@@ -358,6 +358,14 @@ class SettingsPage extends StatelessWidget {
           onTap: controller.pickSaveDirectory,
         ),
         if (Platform.isAndroid) ...[
+          const Divider(height: 1),
+          SwitchListTile(
+            secondary: const Icon(Icons.folder_open_outlined),
+            title: const Text('接收后显示保存位置入口'),
+            subtitle: const Text('收到文件时，在应用提示和系统通知中提供打开保存位置的按钮'),
+            value: controller.showReceiveLocation,
+            onChanged: controller.setShowReceiveLocation,
+          ),
           const Divider(height: 1),
           ListTile(
             leading: const Icon(Icons.dashboard_customize_outlined),

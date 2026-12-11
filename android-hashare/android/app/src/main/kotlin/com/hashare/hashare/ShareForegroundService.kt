@@ -1,5 +1,6 @@
 package com.hashare.hashare
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,6 +9,11 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -24,18 +30,23 @@ class ShareForegroundService : Service() {
         private const val ACTION_START = "com.hashare.hashare.START"
         private const val ACTION_STOP = "com.hashare.hashare.STOP"
         private const val START_TIMEOUT_MS = 20_000L
+        private const val KEY_SHARING_ENABLED = "sharing_enabled"
 
         var isServiceRunning = false
             private set
         var isServiceRequested = false
             private set
         private var startPending = false
-        private var hasRequestedService = false
         private var activeService: ShareForegroundService? = null
 
         fun startForActivity(context: Context) {
-            if (!hasRequestedService) requestStart(context)
+            if (sharingPrefs(context).getBoolean(KEY_SHARING_ENABLED, true)) {
+                requestStart(context)
+            }
         }
+
+        private fun sharingPrefs(context: Context) =
+            context.getSharedPreferences(SharePlatform.PREFS_NAME, Context.MODE_PRIVATE)
 
         fun requestStart(context: Context): Boolean {
             if (isServiceRequested) return true
@@ -49,14 +60,14 @@ class ShareForegroundService : Service() {
                 startPending = true
             }
             isServiceRequested = true
-            hasRequestedService = true
+            sharingPrefs(context).edit().putBoolean(KEY_SHARING_ENABLED, true).apply()
             ShareTileService.requestSync(context)
             return true
         }
 
-        fun requestStop(): Boolean {
+        fun requestStop(context: Context): Boolean {
+            sharingPrefs(context).edit().putBoolean(KEY_SHARING_ENABLED, false).apply()
             isServiceRequested = false
-            hasRequestedService = true
             activeService?.stopSharing()
             return true
         }
@@ -72,7 +83,7 @@ class ShareForegroundService : Service() {
                 ShareTileService.requestSync(service)
             } else if (error != 0) {
                 ShareEngine.platform.postTransferNotification("启动互传失败", "错误码 $error", true, "")
-                requestStop()
+                service.failStart()
             }
         }
     }
@@ -80,10 +91,20 @@ class ShareForegroundService : Service() {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val reportLanChange = Runnable { ShareEngine.notifyLanChanged() }
+    private var lanCallbackRegistered = false
+    private val lanCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = queueLanChange()
+
+        override fun onLost(network: Network) = queueLanChange()
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
+            queueLanChange()
+    }
     private val startTimedOut = Runnable {
         if (activeService === this && isServiceRequested && !isServiceRunning) {
             ShareEngine.platform.postTransferNotification("启动互传失败", "服务启动超时", true, "")
-            requestStop()
+            failStart()
         }
     }
 
@@ -96,15 +117,14 @@ class ShareForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            requestStop()
+            requestStop(this)
             stopSelf()
             return START_NOT_STICKY
         }
 
         startPending = false
-        if (intent == null && !hasRequestedService) {
-            isServiceRequested = true
-            hasRequestedService = true
+        if (intent == null) {
+            isServiceRequested = sharingPrefs(this).getBoolean(KEY_SHARING_ENABLED, false)
         }
         activeService = this
         val notification = buildNotification()
@@ -119,7 +139,7 @@ class ShareForegroundService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
         } catch (_: RuntimeException) {
-            requestStop()
+            failStart()
             return START_NOT_STICKY
         }
         if (!isServiceRequested) {
@@ -130,9 +150,10 @@ class ShareForegroundService : Service() {
         try {
             ShareEngine.get(this)
             ShareEngine.setCoreEnabled(true)
+            watchLanChanges()
             mainHandler.postDelayed(startTimedOut, START_TIMEOUT_MS)
         } catch (_: RuntimeException) {
-            requestStop()
+            failStart()
             return START_NOT_STICKY
         }
         return START_STICKY
@@ -140,6 +161,7 @@ class ShareForegroundService : Service() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(startTimedOut)
+        stopWatchingLanChanges()
         if (activeService === this) {
             activeService = null
             isServiceRunning = false
@@ -155,12 +177,47 @@ class ShareForegroundService : Service() {
         mainHandler.removeCallbacks(startTimedOut)
         isServiceRunning = false
         ShareEngine.setCoreEnabled(false)
+        stopWatchingLanChanges()
         releaseLocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
         ShareTileService.requestSync(this)
         stopSelf()
     }
 
+    private fun failStart() {
+        isServiceRequested = false
+        stopSharing()
+    }
+
+    private fun queueLanChange() {
+        if (!isServiceRequested) return
+        mainHandler.removeCallbacks(reportLanChange)
+        mainHandler.postDelayed(reportLanChange, 180)
+    }
+
+    private fun watchLanChanges() {
+        if (lanCallbackRegistered) return
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+            .build()
+        lanCallbackRegistered = runCatching {
+            manager.registerNetworkCallback(request, lanCallback, mainHandler)
+        }.isSuccess
+    }
+
+    private fun stopWatchingLanChanges() {
+        mainHandler.removeCallbacks(reportLanChange)
+        if (lanCallbackRegistered) {
+            lanCallbackRegistered = false
+            runCatching {
+                getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(lanCallback)
+            }
+        }
+    }
+
+    @SuppressLint("WakelockTimeout")
     private fun acquireLocks() {
         try {
             if (multicastLock == null) {
@@ -183,7 +240,8 @@ class ShareForegroundService : Service() {
                 }
             }
             if (wakeLock?.isHeld == false) {
-                wakeLock?.acquire(60 * 60 * 1000L)
+                // Keep the CPU available until the user switches off the sharing service.
+                wakeLock?.acquire()
             }
         } catch (_: Throwable) {
         }

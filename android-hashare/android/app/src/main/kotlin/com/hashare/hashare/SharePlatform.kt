@@ -48,6 +48,7 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
         const val KEY_CUSTOM_DEVICE_NAME = "custom_device_name"
         const val KEY_CUSTOM_SAVE_TREE_URI = "custom_save_tree_uri"
         const val KEY_CUSTOM_SAVE_LABEL = "custom_save_label"
+        private const val KEY_SHOW_RECEIVE_LOCATION = "show_receive_location"
         const val KEY_TCP_PORT = "tcp_port"
         const val KEY_UDP_PORT = "udp_port"
         const val KEY_CAMPUS_MODE = "campus_cross_subnet_enabled"
@@ -102,8 +103,9 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
                         "liquidGlassMode" to liquidGlassMode,
                         "savedDevicesJson" to savedDevicesJson,
                         "tzOffsetSecs" to tzOffsetSecs,
-                        "versionName" to (pkgInfo?.versionName ?: "0.1.2"),
-                        "autoCheckUpdate" to autoCheckUpdate
+                        "versionName" to (pkgInfo?.versionName ?: "0.1.3"),
+                        "autoCheckUpdate" to autoCheckUpdate,
+                        "showReceiveLocation" to prefs.getBoolean(KEY_SHOW_RECEIVE_LOCATION, true)
                     )
                 )
             }
@@ -194,6 +196,22 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
                 }.start()
             }
 
+            "setShowReceiveLocation" -> {
+                val enabled = call.argument<Boolean>("enabled") ?: true
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                    .putBoolean(KEY_SHOW_RECEIVE_LOCATION, enabled).apply()
+                result.success(null)
+            }
+
+            "openReceiveLocation" -> {
+                val folder = call.argument<String>("folderUri")?.let(Uri::parse)
+                    ?: configuredReceiveFolder()
+                val activity = ShareEngine.visibleActivity
+                result.success(activity != null && receiveLocationIntents(folder).any { intent ->
+                    runCatching { activity.startActivity(intent) }.isSuccess
+                })
+            }
+
             "copyToClipboard" -> {
                 val text = call.argument<String>("text") ?: ""
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -206,7 +224,12 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
                 val body = call.argument<String>("body") ?: ""
                 val isError = call.argument<Boolean>("isError") ?: false
                 val path = call.argument<String>("path") ?: ""
-                postTransferNotification(title, body, isError, path)
+                val folder = call.argument<String>("receiveFolderUri")?.let(Uri::parse)
+                val showInApp = call.argument<Boolean>("receiveCompleted") == true &&
+                    ShareEngine.visibleActivity != null
+                if (!showInApp) {
+                    postTransferNotification(title, body, isError, path, receiveFolder = folder)
+                }
                 result.success(true)
             }
 
@@ -451,7 +474,35 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
         return primary
     }
 
-    private fun exportFilesToDownloads(paths: List<String>): List<String?> {
+    private fun defaultReceiveFolder(): Uri = DocumentsContract.buildDocumentUri(
+        "com.android.externalstorage.documents",
+        "primary:${Environment.DIRECTORY_DOWNLOADS}/hAshare"
+    )
+
+    private fun configuredReceiveFolder(): Uri {
+        val tree = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_CUSTOM_SAVE_TREE_URI, null) ?: return defaultReceiveFolder()
+        return runCatching {
+            val uri = Uri.parse(tree)
+            DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri))
+        }.getOrElse { defaultReceiveFolder() }
+    }
+
+    private fun receiveLocationIntents(folder: Uri): List<Intent> = listOf(
+        Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(folder, DocumentsContract.Document.MIME_TYPE_DIR)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (DocumentsContract.isTreeUri(folder)) addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        },
+        Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(DocumentsContract.EXTRA_INITIAL_URI, folder)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    )
+
+    private fun exportFilesToDownloads(paths: List<String>): List<Map<String, String>?> {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val customTreeStr = prefs.getString(KEY_CUSTOM_SAVE_TREE_URI, null)
         val customLabel = prefs.getString(KEY_CUSTOM_SAVE_LABEL, null) ?: "自定义目录"
@@ -473,7 +524,10 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
                             runCatching { DocumentsContract.deleteDocument(contentResolver, created) }
                             throw e
                         }
-                        return@map "$customLabel/${queryDisplayName(created) ?: src.name}"
+                        return@map mapOf(
+                            "label" to "$customLabel/${queryDisplayName(created) ?: src.name}",
+                            "folderUri" to parentUri.toString()
+                        )
                     }
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -495,7 +549,10 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
                         runCatching { contentResolver.delete(uri, null, null) }
                         throw e
                     }
-                    "Download/hAshare/${queryDisplayName(uri) ?: src.name}"
+                    mapOf(
+                        "label" to "Download/hAshare/${queryDisplayName(uri) ?: src.name}",
+                        "folderUri" to defaultReceiveFolder().toString()
+                    )
                 } else {
                     @Suppress("DEPRECATION")
                     val dlDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "hAshare")
@@ -503,7 +560,7 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
                     val dst = File(dlDir, src.name)
                     FileInputStream(src).use { inp -> FileOutputStream(dst).use { out -> inp.copyTo(out, 65536) } }
                     MediaScannerConnection.scanFile(this, arrayOf(dst.absolutePath), arrayOf(mime), null)
-                    dst.absolutePath
+                    mapOf("label" to dst.absolutePath, "folderUri" to defaultReceiveFolder().toString())
                 }
             } catch (_: Exception) {
                 null
@@ -541,7 +598,8 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
         isError: Boolean,
         path: String,
         notifId: Int = transferNotifCounter.incrementAndGet(),
-        timeoutMs: Long = 0
+        timeoutMs: Long = 0,
+        receiveFolder: Uri? = null
     ) {
         try {
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -556,8 +614,12 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
             }
             manager.createNotificationChannel(channel)
 
-            var tapIntent: Intent? = null
-            if (path.isNotBlank()) {
+            val folderIntent = receiveFolder?.let { folder ->
+                receiveLocationIntents(folder).asReversed()
+                    .firstOrNull { it.resolveActivity(packageManager) != null }
+            }
+            var tapIntent: Intent? = folderIntent
+            if (tapIntent == null && path.isNotBlank()) {
                 val file = File(path)
                 if (file.exists() && file.isFile) {
                     val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
@@ -590,6 +652,11 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
                 .setAutoCancel(true)
                 .setContentIntent(pendingIntent)
             if (timeoutMs > 0) builder.setTimeoutAfter(timeoutMs)
+            if (folderIntent != null) {
+                builder.addAction(
+                    Notification.Action.Builder(null, "打开保存位置", pendingIntent).build()
+                )
+            }
 
             manager.notify(notifId, builder.build())
         } catch (_: Throwable) {

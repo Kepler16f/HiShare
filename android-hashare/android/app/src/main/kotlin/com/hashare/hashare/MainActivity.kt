@@ -6,6 +6,7 @@ import android.app.DownloadManager
 import android.app.StatusBarManager
 import android.content.BroadcastReceiver
 import android.content.ComponentName
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -20,6 +21,7 @@ import android.webkit.MimeTypeMap
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.content.IntentCompat
 import com.hashare.hashare.SharePlatform.Companion.KEY_CAMPUS_MODE
 import com.hashare.hashare.SharePlatform.Companion.KEY_CUSTOM_SAVE_LABEL
 import com.hashare.hashare.SharePlatform.Companion.KEY_CUSTOM_SAVE_TREE_URI
@@ -30,8 +32,10 @@ import io.flutter.plugin.common.MethodChannel
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.file.Files
 
 class MainActivity : FlutterActivity() {
 
@@ -432,67 +436,127 @@ class MainActivity : FlutterActivity() {
         val clean = (name ?: uri.lastPathSegment ?: "file_${System.currentTimeMillis()}")
             .replace(Regex("[/\\\\:*?\"<>|]"), "_")
             .trim()
-        return if (clean.isEmpty()) "file_${System.currentTimeMillis()}" else clean
+        return if (clean.isEmpty() || clean == "." || clean == "..") {
+            "file_${System.currentTimeMillis()}"
+        } else clean
     }
 
-    private fun stageUriToCache(uri: Uri, batchDir: File): String? {
-        return try {
-            val origName = queryDisplayName(uri)
-            var dst = File(batchDir, origName)
-            var idx = 1
-            while (dst.exists()) {
-                val dot = origName.lastIndexOf('.')
-                val alt = if (dot > 0) {
-                    "${origName.substring(0, dot)}_$idx${origName.substring(dot)}"
-                } else {
-                    "${origName}_$idx"
-                }
-                dst = File(batchDir, alt)
-                idx++
+    private fun availableCachePath(dir: File, name: String): File {
+        var path = File(dir, name)
+        val dot = name.lastIndexOf('.')
+        var index = 1
+        while (path.exists()) {
+            val candidate = if (dot > 0) {
+                "${name.substring(0, dot)}_$index${name.substring(dot)}"
+            } else {
+                "${name}_$index"
             }
+            path = File(dir, candidate)
+            index++
+        }
+        return path
+    }
+
+    private fun stageUriToCache(uri: Uri, batchDir: File, allowTree: Boolean = false): String? {
+        var destination: File? = null
+        return try {
+            if (allowTree && DocumentsContract.isTreeUri(uri)) {
+                val documentId = if (DocumentsContract.isDocumentUri(this, uri)) {
+                    DocumentsContract.getDocumentId(uri)
+                } else {
+                    DocumentsContract.getTreeDocumentId(uri)
+                }
+                val document = DocumentsContract.buildDocumentUriUsingTree(uri, documentId)
+                if (contentResolver.getType(document) == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    val folder = availableCachePath(batchDir, queryDisplayName(document))
+                    destination = folder
+                    stageSharedTree(uri, documentId, folder)
+                    return folder.absolutePath
+                }
+            }
+            val dst = availableCachePath(batchDir, queryDisplayName(uri))
+            destination = dst
             contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(dst).use { output ->
                     input.copyTo(output, 65536)
                 }
             } ?: return null
             dst.absolutePath
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
+            destination?.deleteRecursively()
             null
         }
     }
 
+    private fun stageSharedTree(treeUri: Uri, rootId: String, destination: File) {
+        if (!destination.mkdir()) throw IOException("Could not stage directory")
+        val pending = ArrayDeque<Pair<String, File>>()
+        val visited = hashSetOf(rootId)
+        var stagedFile = false
+        pending.addLast(rootId to destination)
+        val columns = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        )
+        while (pending.isNotEmpty()) {
+            val (documentId, directory) = pending.removeFirst()
+            val children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, documentId)
+            contentResolver.query(children, columns, null, null, null)?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val childId = cursor.getString(0)
+                    val document = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                    if (cursor.getString(1) == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        if (!visited.add(childId)) throw IOException("Repeated shared directory")
+                        val childDirectory = availableCachePath(directory, queryDisplayName(document))
+                        if (!childDirectory.mkdir()) throw IOException("Could not stage directory")
+                        pending.addLast(childId to childDirectory)
+                    } else {
+                        if (stageUriToCache(document, directory) == null) {
+                            throw IOException("Could not read shared file")
+                        }
+                        stagedFile = true
+                    }
+                }
+            } ?: throw IOException("Could not list shared directory")
+        }
+        if (!stagedFile) throw IOException("Shared directory contains no files")
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
-        if (intent == null) return
-        val uris = mutableListOf<Uri>()
-        when (intent.action) {
-            Intent.ACTION_SEND -> {
-                val u = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
-                }
-                if (u != null) uris.add(u)
-            }
-            Intent.ACTION_SEND_MULTIPLE -> {
-                val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
-                }
-                if (list != null) uris.addAll(list)
+        if (intent == null ||
+            (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE)) return
+        val uris = linkedSetOf<Uri>()
+        runCatching {
+            if (intent.action == Intent.ACTION_SEND_MULTIPLE) {
+                IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                    ?.filterIsInstance<Uri>()?.let(uris::addAll)
+            } else {
+                IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                    ?.let(uris::add)
             }
         }
-        if (uris.isEmpty()) return
+        intent.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let(uris::add)
+        }
+        if (uris.isEmpty()) intent.data?.let(uris::add)
 
+        ShareEngine.beginSharedImport()
+        if (uris.isEmpty()) {
+            ShareEngine.deliverSharedFiles(emptyList(), 1)
+            return
+        }
         Thread {
-            val batchDir = File(sendCacheDir(), "share_${System.currentTimeMillis()}").apply { mkdirs() }
-            val staged = uris.mapNotNull { stageUriToCache(it, batchDir) }
-            if (staged.isNotEmpty()) {
-                runOnUiThread {
-                    ShareEngine.deliverSharedFiles(staged)
-                }
+            val staged = try {
+                val batchDir = Files.createTempDirectory(sendCacheDir().toPath(), "share_").toFile()
+                uris.mapNotNull { uri ->
+                    if (uri.scheme != ContentResolver.SCHEME_CONTENT) return@mapNotNull null
+                    stageUriToCache(uri, batchDir, allowTree = true)
+                }.also { if (it.isEmpty()) batchDir.delete() }
+            } catch (_: Exception) {
+                emptyList()
+            }
+            runOnUiThread {
+                ShareEngine.deliverSharedFiles(staged, uris.size - staged.size)
             }
         }.start()
     }

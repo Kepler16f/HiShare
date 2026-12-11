@@ -514,7 +514,18 @@ impl DiscoverySocket {
                     }
                 }
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "android")]
+            {
+                let lans = crate::net::lans();
+                if lans.is_empty() {
+                    let _ = socket.join_multicast_v4(&MULTICAST, &Ipv4Addr::UNSPECIFIED);
+                } else {
+                    for nic in &lans {
+                        let _ = socket.join_multicast_v4(&MULTICAST, &nic.ip);
+                    }
+                }
+            }
+            #[cfg(not(any(windows, target_os = "android")))]
             {
                 let _ = socket.join_multicast_v4(&MULTICAST, &Ipv4Addr::UNSPECIFIED);
             }
@@ -525,6 +536,41 @@ impl DiscoverySocket {
             bound_port,
             shared_fallback,
         })
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn refresh_multicast(
+        &self,
+        previous: &[crate::net::Nic],
+        current: &[crate::net::Nic],
+    ) {
+        if self.shared_fallback {
+            return;
+        }
+        if previous.is_empty() && !current.is_empty() {
+            let _ = self.socket.leave_multicast_v4(&MULTICAST, &Ipv4Addr::UNSPECIFIED);
+        }
+        for nic in previous {
+            if !current.iter().any(|active| active.ip == nic.ip) {
+                let _ = self.socket.leave_multicast_v4(&MULTICAST, &nic.ip);
+            }
+        }
+        if current.is_empty() {
+            let _ = self.socket.join_multicast_v4(&MULTICAST, &Ipv4Addr::UNSPECIFIED);
+        } else {
+            for nic in current {
+                let _ = self.socket.join_multicast_v4(&MULTICAST, &nic.ip);
+            }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn needs_rebind(&self, lans: &[crate::net::Nic]) -> bool {
+        !lans.is_empty()
+            && self.socket.local_addr().is_ok_and(|addr| {
+                !addr.ip().is_unspecified()
+                    && !lans.iter().any(|nic| addr.ip() == IpAddr::V4(nic.ip))
+            })
     }
 
     pub fn send(&self, dst: Ipv4Addr, data: &[u8]) -> Result<()> {

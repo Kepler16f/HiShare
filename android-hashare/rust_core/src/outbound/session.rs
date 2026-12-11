@@ -187,6 +187,7 @@ fn connect_data_channel(
     advertised_ip: &str,
     peer_ip: &str,
     port: u16,
+    local: &str,
     label: &str,
     log: &dyn Fn(&str),
 ) -> Result<Channel> {
@@ -195,23 +196,23 @@ fn connect_data_channel(
     }
     let adv_usable = is_private_ipv4(advertised_ip) && advertised_ip != "0.0.0.0";
     if adv_usable && advertised_ip == peer_ip {
-        return Channel::connect(advertised_ip, port, Duration::from_secs(8));
+        return Channel::connect_via(advertised_ip, port, Duration::from_secs(8), Some(local));
     }
     if adv_usable {
-        match Channel::connect(advertised_ip, port, Duration::from_secs(3)) {
+        match Channel::connect_via(advertised_ip, port, Duration::from_secs(3), Some(local)) {
             Ok(ch) => return Ok(ch),
             Err(first_err) => {
                 log(&format!(
                     "[{label}] 直连对端声明地址 {advertised_ip}:{port} 失败（{first_err}），回退到控制通道地址 {peer_ip}:{port}"
                 ));
-                return Channel::connect(peer_ip, port, Duration::from_secs(8));
+                return Channel::connect_via(peer_ip, port, Duration::from_secs(8), Some(local));
             }
         }
     }
     log(&format!(
         "[{label}] 对端声明地址 {advertised_ip:?} 不可跨段直连，改用控制通道地址 {peer_ip}:{port}"
     ));
-    Channel::connect(peer_ip, port, Duration::from_secs(8))
+    Channel::connect_via(peer_ip, port, Duration::from_secs(8), Some(local))
 }
 
 fn send_encrypted(
@@ -268,6 +269,8 @@ pub(super) fn send_once(
 
         do_handshake(peer_ip, peer_port, log)?
     };
+    let socket_local = channel.local_ip();
+    let data_local = socket_local.as_deref().unwrap_or(&local);
     let cross_campus = crate::net::is_cross_subnet(&local, peer_ip);
     let net_local = if cross_campus {
         crate::net::same_subnet_alias(&local, peer_ip)
@@ -689,7 +692,7 @@ pub(super) fn send_once(
                 continue;
             }
             let byte_attempt = (|| -> Result<(Channel, [u8; 32])> {
-                let mut chan = connect_data_channel(&ip, peer_ip, port, "byte", log)?;
+                let mut chan = connect_data_channel(&ip, peer_ip, port, data_local, "byte", log)?;
                 chan.set_label("byte");
                 let mut bkey = [0u8; 32];
                 rand::rngs::OsRng.fill_bytes(&mut bkey);
@@ -798,7 +801,7 @@ pub(super) fn send_once(
             }
             let fkey = file_key.ok_or(Error::Format)?;
 
-            let mut chan = connect_data_channel(&ip, peer_ip, port, "file", log)?;
+            let mut chan = connect_data_channel(&ip, peer_ip, port, data_local, "file", log)?;
             chan.set_label("file#1");
 
             let chunk = chunk_size();

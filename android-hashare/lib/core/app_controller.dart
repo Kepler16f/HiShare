@@ -34,6 +34,8 @@ class AppController extends ChangeNotifier {
   List<HistoryRecord> history = [];
   List<Map<String, String>> lanInterfaces = [];
   List<String> pendingSharedFiles = [];
+  bool importingSharedFiles = false;
+  String? sharedImportError;
   List<RecentSavedFile> recentSaved = [];
   List<SavedDevice> savedDevices = [];
 
@@ -48,8 +50,9 @@ class AppController extends ChangeNotifier {
   bool minimizeToTray = true;
   int configuredTcpPort = 5684;
   int configuredUdpPort = 5684;
-  String appVersion = '0.1.0';
+  String appVersion = '0.1.3';
   bool autoCheckUpdate = true;
+  bool showReceiveLocation = true;
   bool checkingUpdate = false;
   bool downloadingUpdate = false;
 
@@ -66,14 +69,15 @@ class AppController extends ChangeNotifier {
   String _lastPolledRaw = '';
   String _lastNicsSig = '';
 
-  void Function(CoreEvent ev)? onEventToast;
+  void Function(CoreEvent ev, String? receiveFolderUri)? onEventToast;
   void Function(UpdateCheckResult result)? onUpdateAvailable;
   void Function(String msg, bool isError)? onBannerMessage;
+  VoidCallback? onSharedFileImport;
 
   Future<void> initialize() async {
     try {
       NativeBridge.setHandlers(
-        onSharedFiles: _appendSharedFiles,
+        onSharedFiles: _acceptSharedImport,
         onUpdateDownloadEvent: (status, detail) {
           downloadingUpdate = false;
           notifyListeners();
@@ -84,6 +88,7 @@ class AppController extends ChangeNotifier {
           }
         },
         onServiceRequested: _applyAndroidServiceRequest,
+        onLanChanged: _onAndroidLanChanged,
         onRequestExit: () {
           exitDesktopApp();
         },
@@ -99,6 +104,7 @@ class AppController extends ChangeNotifier {
       configuredUdpPort = info.udpPort;
       appVersion = info.versionName;
       autoCheckUpdate = info.autoCheckUpdate;
+      showReceiveLocation = info.showReceiveLocation;
       themeMode = _parseThemeMode(info.themeMode);
       liquidGlassMode = LiquidGlassMode.fromName(info.liquidGlassMode);
       if (liquidGlassMode.enabled) {
@@ -118,7 +124,7 @@ class AppController extends ChangeNotifier {
 
       await refreshLanInterfaces();
 
-      _appendSharedFiles(await NativeBridge.takePendingSharedFiles());
+      _acceptSharedImport(await NativeBridge.takePendingSharedFiles());
 
       if (!Platform.isAndroid) await startService();
       pingAllSavedDevices();
@@ -154,6 +160,12 @@ class AppController extends ChangeNotifier {
         notifyListeners();
       }
     } catch (_) {}
+  }
+
+  Future<void> _onAndroidLanChanged() async {
+    if (!initialized) return;
+    await refreshLanInterfaces();
+    if (snapshot.running) _ffi.triggerScan();
   }
 
   Future<void> startService() async {
@@ -627,8 +639,24 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> openReceiveFolder() async {
+    if (Platform.isAndroid) {
+      await openAndroidReceiveLocation();
+      return;
+    }
     if (recvDirPath.isEmpty) return;
     await NativeBridge.openFolder(recvDirPath);
+  }
+
+  Future<void> openAndroidReceiveLocation([String? folderUri]) async {
+    if (!await NativeBridge.openAndroidReceiveLocation(folderUri)) {
+      onBannerMessage?.call('无法在文件管理器中打开保存位置', true);
+    }
+  }
+
+  Future<void> setShowReceiveLocation(bool enabled) async {
+    await NativeBridge.setShowReceiveLocation(enabled);
+    showReceiveLocation = enabled;
+    notifyListeners();
   }
 
   Future<void> setAutostart(bool enabled) async {
@@ -844,14 +872,26 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  void _appendSharedFiles(List<String> paths) {
-    if (paths.isEmpty) return;
-    pendingSharedFiles = [...pendingSharedFiles, ...paths];
+  void _acceptSharedImport(SharedFileImport imported) {
+    if (imported.paths.isEmpty &&
+        imported.failedCount == 0 &&
+        imported.importing == importingSharedFiles) {
+      return;
+    }
+    importingSharedFiles = imported.importing;
+    pendingSharedFiles = [...pendingSharedFiles, ...imported.paths];
+    if (imported.failedCount > 0) {
+      sharedImportError = '${imported.failedCount} 个分享项目无法读取，请从原应用重新分享';
+    } else if (imported.paths.isNotEmpty && !imported.importing) {
+      sharedImportError = null;
+    }
+    onSharedFileImport?.call();
     notifyListeners();
   }
 
   void clearPendingShared() {
     pendingSharedFiles = [];
+    sharedImportError = null;
     notifyListeners();
   }
 
@@ -861,10 +901,12 @@ class AppController extends ChangeNotifier {
     List<String>? explicitPaths,
   }) async {
     List<String> paths = explicitPaths ?? [];
-    if (paths.isEmpty && pendingSharedFiles.isNotEmpty) {
+    if (paths.isEmpty && importingSharedFiles) {
+      return '正在暂存分享文件，请稍候再发送';
+    }
+    final usesPendingFiles = paths.isEmpty && pendingSharedFiles.isNotEmpty;
+    if (usesPendingFiles) {
       paths = List<String>.from(pendingSharedFiles);
-      pendingSharedFiles = [];
-      notifyListeners();
     }
     if (paths.isEmpty) {
       paths = await NativeBridge.pickFiles();
@@ -883,6 +925,7 @@ class AppController extends ChangeNotifier {
     if (rc != 0) {
       return '启动发送失败（错误码 $rc）';
     }
+    if (usesPendingFiles) clearPendingShared();
     return null;
   }
 
@@ -982,6 +1025,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> _handleEvent(CoreEvent ev) async {
+    String? receiveFolderUri;
     if (ev.kind == 'clip' && ev.clipText != null) {
       await NativeBridge.copyToClipboard(ev.clipText!);
     }
@@ -991,12 +1035,15 @@ class AppController extends ChangeNotifier {
         final p = ev.savedPaths[i];
         final name = p.split(RegExp(r'[/\\]')).last;
         final exp = i < exported.length ? exported[i] : null;
+        if (Platform.isAndroid && showReceiveLocation) {
+          receiveFolderUri ??= exp?.folderUri;
+        }
         recentSaved.insert(
           0,
           RecentSavedFile(
             localPath: p,
             displayName: name,
-            exportedLabel: exp,
+            exportedLabel: exp?.label,
             receivedAt: DateTime.now(),
           ),
         );
@@ -1028,9 +1075,11 @@ class AppController extends ChangeNotifier {
         body: ev.body,
         isError: isError,
         path: targetPath,
+        receiveFolderUri: receiveFolderUri,
+        receiveCompleted: ev.kind == 'recv_ok',
       );
     }
-    onEventToast?.call(ev);
+    onEventToast?.call(ev, receiveFolderUri);
   }
 
   @override

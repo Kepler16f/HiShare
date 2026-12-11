@@ -608,7 +608,7 @@ fn ask_confirm(
     (accepted, drained)
 }
 
-fn spawn_advertiser(identity: String, udp_port: u16) {
+fn spawn_advertiser(identity: String, socket: discovery::DiscoverySocket) -> std::io::Result<()> {
     engine().discovery_alive.store(true, Ordering::SeqCst);
     std::thread::Builder::new()
         .name("hashare-discovery".to_string())
@@ -625,19 +625,8 @@ fn spawn_advertiser(identity: String, udp_port: u16) {
             let _alive_guard = AliveGuard;
 
             let eng = engine();
-            let socket = match discovery::DiscoverySocket::bind_on(udp_port) {
-                Ok(s) => s,
-                Err(e) => {
-                    eng.udp_bound_port.store(0, Ordering::SeqCst);
-                    eng.push_event(serde_json::json!({
-                        "kind": "info",
-                        "title": "发现服务提示",
-                        "body": format!("绑定发现端口失败：{e}"),
-                        "timestamp_ms": crate::clock::now_millis(),
-                    }));
-                    return;
-                }
-            };
+            #[cfg(target_os = "android")]
+            let mut socket = socket;
 
             if let Ok(cloned) = socket.try_clone() {
                 if let Ok(mut slot) = eng.discovery_tx.lock() {
@@ -789,7 +778,26 @@ fn spawn_advertiser(identity: String, udp_port: u16) {
                     || followup_due
                     || last_broadcast.elapsed() >= Duration::from_millis(900)
                 {
-                    lans = crate::net::lans();
+                    let refreshed = crate::net::lans();
+                    #[cfg(target_os = "android")]
+                    {
+                        if socket.needs_rebind(&refreshed) {
+                            if let Ok(replacement) = discovery::DiscoverySocket::bind_on(socket.target_port) {
+                                if let Ok(cloned) = replacement.try_clone() {
+                                    if let Ok(mut slot) = eng.discovery_tx.lock() {
+                                        *slot = Some(cloned);
+                                    }
+                                }
+                                eng.udp_bound_port.store(replacement.bound_port, Ordering::SeqCst);
+                                eng.udp_fallback.store(replacement.shared_fallback, Ordering::SeqCst);
+                                socket = replacement;
+                            }
+                        }
+                        if lans != refreshed || force {
+                            socket.refresh_multicast(&lans, &refreshed);
+                        }
+                    }
+                    lans = refreshed;
                     let campus = crate::net::campus_mode();
                     // Always probe explicitly saved probe IPs regardless of campus toggle
                     let probe_targets = eng.probe_ips_snapshot();
@@ -988,7 +996,7 @@ fn spawn_advertiser(identity: String, udp_port: u16) {
                 }
             }
         })
-        .ok();
+        .map(|_| ())
 }
 
 fn serve_one(
@@ -1283,7 +1291,22 @@ pub extern "C" fn hashare_start_service(port: u16) -> i32 {
             "timestamp_ms": crate::clock::now_millis(),
         }));
     }
-    spawn_advertiser(identity, udp_port);
+    if let Err(e) = discovery::DiscoverySocket::bind_on(udp_port)
+        .and_then(|socket| {
+            spawn_advertiser(identity, socket).map_err(|e| crate::Error::Io(e.to_string()))
+        })
+    {
+        eng.running.store(false, Ordering::SeqCst);
+        eng.discovery_alive.store(false, Ordering::SeqCst);
+        eng.udp_bound_port.store(0, Ordering::SeqCst);
+        eng.push_event(serde_json::json!({
+            "kind": "info",
+            "title": "发现服务启动失败",
+            "body": e.to_string(),
+            "timestamp_ms": crate::clock::now_millis(),
+        }));
+        return -3;
+    }
 
     eng.tcp_alive.store(true, Ordering::SeqCst);
     std::thread::Builder::new()

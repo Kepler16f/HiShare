@@ -22,6 +22,8 @@ internal object ShareEngine {
         private set
 
     private val pendingSharedPaths = mutableListOf<String>()
+    private var pendingShareFailures = 0
+    private var activeShareImports = 0
     private var flutterReadyForSharedFiles = false
     private var coreReady = false
     private var coreEnabled = false
@@ -65,13 +67,25 @@ internal object ShareEngine {
         updateConfirmationNotification()
     }
 
-    fun deliverSharedFiles(paths: List<String>) {
+    fun beginSharedImport() {
+        activeShareImports++
         if (flutterReadyForSharedFiles) {
-            channel.invokeMethod("onSharedFiles", paths)
-        } else {
-            pendingSharedPaths.addAll(paths)
+            channel.invokeMethod("onSharedFiles", sharedImportResult(emptyList(), 0))
         }
     }
+
+    fun deliverSharedFiles(paths: List<String>, failedCount: Int) {
+        activeShareImports--
+        if (flutterReadyForSharedFiles) {
+            channel.invokeMethod("onSharedFiles", sharedImportResult(paths, failedCount))
+        } else {
+            pendingSharedPaths.addAll(paths)
+            pendingShareFailures += failedCount
+        }
+    }
+
+    private fun sharedImportResult(paths: List<String>, failedCount: Int) =
+        mapOf("paths" to paths, "failedCount" to failedCount, "importing" to (activeShareImports > 0))
 
     fun setCoreEnabled(enabled: Boolean) {
         if (coreEnabled == enabled) return
@@ -94,7 +108,7 @@ internal object ShareEngine {
             "requestShareService" -> {
                 val enabled = call.argument<Boolean>("enabled") == true
                 result.success(if (enabled) ShareForegroundService.requestStart(platform)
-                    else ShareForegroundService.requestStop())
+                    else ShareForegroundService.requestStop(platform))
             }
             "reportShareService" -> {
                 if (call.argument<Int>("id") == requestId) {
@@ -109,8 +123,9 @@ internal object ShareEngine {
             }
             "takePendingSharedFiles" -> {
                 flutterReadyForSharedFiles = true
-                result.success(ArrayList(pendingSharedPaths))
+                result.success(sharedImportResult(ArrayList(pendingSharedPaths), pendingShareFailures))
                 pendingSharedPaths.clear()
+                pendingShareFailures = 0
             }
             "updatePendingConfirmation" -> {
                 val title = call.argument<String>("title")
@@ -136,5 +151,9 @@ internal object ShareEngine {
         } else {
             platform.clearConfirmation()
         }
+    }
+
+    fun notifyLanChanged() {
+        if (coreReady && coreEnabled) channel.invokeMethod("onLanChanged", null)
     }
 }

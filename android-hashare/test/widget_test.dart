@@ -5,6 +5,38 @@ import 'package:hashare/core/native_bridge.dart';
 import 'package:hashare/ui/update_dialog.dart';
 
 void main() {
+  test('shared-file import accepts Windows paths and Android batch results', () {
+    final desktop = SharedFileImport.fromPlatformValue([
+      r'C:\Downloads\共享文件夹',
+      r'C:\Downloads\report.pdf',
+    ]);
+    expect(desktop.paths, hasLength(2));
+    expect(desktop.paths.first, endsWith('共享文件夹'));
+    expect(desktop.importing, isFalse);
+
+    final mobile = SharedFileImport.fromPlatformValue({
+      'paths': ['/cache/send_staging/report.pdf', null, ''],
+      'failedCount': 1,
+      'importing': true,
+    });
+    expect(mobile.paths, ['/cache/send_staging/report.pdf']);
+    expect(mobile.failedCount, 1);
+    expect(mobile.importing, isTrue);
+  });
+
+  test('received file action uses the exported folder URI', () {
+    const uri = 'content://com.android.externalstorage.documents/document/primary%3ADownload';
+    final exported = ReceiveExport.fromPlatformValue({
+      'label': 'Download/report.pdf',
+      'folderUri': uri,
+    });
+
+    expect(exported?.label, 'Download/report.pdf');
+    expect(exported?.folderUri, uri);
+    expect(ReceiveExport.fromPlatformValue(null), isNull);
+    expect(ReceiveExport.fromPlatformValue({'folderUri': uri}), isNull);
+  });
+
   testWidgets('update dialog fits a narrow window and scrolls on desktop', (
     tester,
   ) async {

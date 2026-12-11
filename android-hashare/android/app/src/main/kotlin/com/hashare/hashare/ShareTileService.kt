@@ -34,7 +34,7 @@ class ShareTileService : TileService() {
     override fun onClick() {
         super.onClick()
         if (ShareForegroundService.isServiceRequested) {
-            ShareForegroundService.requestStop()
+            ShareForegroundService.requestStop(this)
         } else if (!ShareForegroundService.requestStart(this)) {
             Toast.makeText(this, "无法启动 hAshare 互传服务", Toast.LENGTH_SHORT).show()
         }

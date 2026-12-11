@@ -200,8 +200,7 @@ pub(super) fn run_session_once(
             );
         }
 
-        if done_acked && !pending_more && !expected_files.is_empty()
-            && done_count - base_done >= expected_files.len() {
+        if done_acked && !pending_more && done_count - base_done >= expected_files.len().max(1) {
             if debug { eprintln!("[dfile] 全部完成，退出轮询"); }
             break;
         }
@@ -384,8 +383,8 @@ pub(super) fn run_session_once(
                     Ok(None) => {
 
                         if chan.close_reason() == "eof" {
-                            let done_now = !pending_more && !expected_files.is_empty()
-                                && done_count - base_done >= expected_files.len();
+                            let done_now =
+                                !pending_more && done_count - base_done >= expected_files.len().max(1);
                             if !done_now {
                                 let pct = if session.total_bytes == 0 {
                                     0.0
@@ -414,8 +413,8 @@ pub(super) fn run_session_once(
                     }
                     Err(e) => {
 
-                        let done_now = !pending_more && !expected_files.is_empty()
-                            && done_count - base_done >= expected_files.len();
+                        let done_now =
+                            !pending_more && done_count - base_done >= expected_files.len().max(1);
                         if done_now {
                             if debug {
                                 eprintln!("[dfile] 传输已完成，对端关闭连接（{e}），按成功处理");
@@ -926,8 +925,7 @@ pub(super) fn run_session_once(
             byte_errors = 0;
         }
 
-        if done_acked && !pending_more && !expected_files.is_empty()
-            && done_count - base_done >= expected_files.len() {
+        if done_acked && !pending_more && done_count - base_done >= expected_files.len().max(1) {
             if debug { eprintln!("[dfile] 已收齐并 ACK，跳过主通道尾部"); }
             break;
         }
@@ -937,7 +935,7 @@ pub(super) fn run_session_once(
             Err(e) => {
 
                 let done_now =
-                    !expected_files.is_empty() && done_count >= expected_files.len();
+                    !pending_more && done_count - base_done >= expected_files.len().max(1);
                 if done_now {
                     if debug { eprintln!("[ctl] 传输已完成，对端关闭连接（{e}），按成功处理"); }
                     None
@@ -948,8 +946,8 @@ pub(super) fn run_session_once(
         };
 
         if ctl_frame.is_none() && control.close_reason() == "eof" {
-            let done_now = !pending_more && !expected_files.is_empty()
-                && done_count - base_done >= expected_files.len();
+            let done_now =
+                !pending_more && done_count - base_done >= expected_files.len().max(1);
             if !done_now {
                 let pct = if session.total_bytes == 0 {
                     0.0

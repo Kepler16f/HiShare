@@ -246,7 +246,7 @@ fn enumerate_windows_nics_uncached() -> Vec<WinNicEntry> {
 
     let mut out: Vec<WinNicEntry> = Vec::new();
     for (_, entry) in chosen {
-        if out.iter().any(|seen| seen.nic.network() == entry.nic.network()) {
+        if out.iter().any(|seen| seen.if_index == entry.if_index && seen.nic.ip == entry.nic.ip) {
             continue;
         }
         out.push(entry);
@@ -328,124 +328,148 @@ pub fn bind_udp_to_physical_if(sock: &std::net::UdpSocket, dst: Ipv4Addr) {
     }
 }
 
-/// Connect a TCP stream directly via the physical LAN interface (`IP_UNICAST_IF` + source IP bind)
-/// on Windows so cross-subnet LAN/campus transfers bypass VPN TUN default routes.
+#[cfg(windows)]
+fn set_tcp_interface(socket: usize, index: u32) -> std::io::Result<()> {
+    use windows_sys::Win32::Networking::WinSock::{
+        setsockopt, WSAGetLastError, IPPROTO_IP, IP_UNICAST_IF,
+    };
+
+    let index = index.to_be();
+    let result = unsafe {
+        setsockopt(socket, IPPROTO_IP, IP_UNICAST_IF, (&index as *const u32).cast(), 4)
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() }))
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn pin_accepted_tcp_to_lan(stream: &std::net::TcpStream) -> std::io::Result<()> {
+    use std::net::IpAddr;
+    use std::os::windows::io::AsRawSocket;
+
+    if let IpAddr::V4(local) = stream.local_addr()?.ip() {
+        if let Some(entry) = windows_nic_entries()
+            .into_iter()
+            .find(|entry| entry.if_index != 0 && entry.nic.ip == local)
+        {
+            set_tcp_interface(stream.as_raw_socket() as usize, entry.if_index)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn tcp_lan_interface(
+    entries: &[WinNicEntry],
+    target: Ipv4Addr,
+    preferred: Option<Ipv4Addr>,
+) -> Option<WinNicEntry> {
+    let matching = entries
+        .iter()
+        .filter(|entry| entry.if_index != 0 && entry.nic.contains(target))
+        .min_by_key(|entry| {
+            (
+                std::cmp::Reverse(u32::from(entry.nic.mask).count_ones()),
+                Some(entry.nic.ip) != preferred,
+            )
+        });
+    matching
+        .or_else(|| {
+            entries.iter().find(|entry| entry.if_index != 0 && Some(entry.nic.ip) == preferred)
+        })
+        .or_else(|| {
+            entries.iter().find(|entry| entry.if_index != 0 && same_campus_class(entry.nic.ip, target))
+        })
+        .or_else(|| entries.iter().find(|entry| entry.if_index != 0))
+        .copied()
+}
+
+/// A LAN connection that selected a physical interface reports its own errors.
 #[cfg(windows)]
 pub fn connect_tcp_bypass_vpn(
     target: std::net::SocketAddrV4,
     timeout: std::time::Duration,
-) -> Option<std::net::TcpStream> {
+    preferred: Option<Ipv4Addr>,
+) -> Option<std::io::Result<std::net::TcpStream>> {
     let dst_ip = *target.ip();
     if dst_ip.is_loopback() || !is_private_lan(dst_ip) {
         return None;
     }
-    let (if_index, local_ip) = best_physical_if_for(dst_ip)?;
-    if if_index == 0 {
-        return None;
-    }
-    // Ensure WinSock2 is initialized before calling raw socket().
-    let _ = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0));
+    let entry = tcp_lan_interface(&windows_nic_entries(), dst_ip, preferred)?;
+    Some(connect_tcp_on_interface(target, timeout, entry))
+}
 
+#[cfg(windows)]
+fn connect_tcp_on_interface(
+    target: std::net::SocketAddrV4,
+    timeout: std::time::Duration,
+    entry: WinNicEntry,
+) -> std::io::Result<std::net::TcpStream> {
+    use std::io::{Error, ErrorKind};
+    use std::net::{TcpStream, UdpSocket};
     use std::os::windows::io::{FromRawSocket, RawSocket};
     use windows_sys::Win32::Networking::WinSock::{
-        bind, closesocket, connect, getsockopt, ioctlsocket, setsockopt, socket, WSAGetLastError,
-        WSAPoll, AF_INET, FIONBIO, INVALID_SOCKET, IN_ADDR, IN_ADDR_0, IPPROTO_IP, IPPROTO_TCP,
-        IP_UNICAST_IF, POLLWRNORM, SOCKADDR, SOCKADDR_IN, SOCK_STREAM, SOL_SOCKET, SO_ERROR,
-        WSAEWOULDBLOCK, WSAPOLLFD,
+        bind, connect, getsockopt, socket, WSAGetLastError, WSAPoll, AF_INET, INVALID_SOCKET,
+        IN_ADDR, IN_ADDR_0, IPPROTO_TCP, POLLWRNORM, SOCKADDR, SOCKADDR_IN, SOCK_STREAM,
+        SOL_SOCKET, SO_ERROR, WSAEWOULDBLOCK, WSAPOLLFD,
     };
 
-    unsafe {
-        let s = socket(AF_INET as i32, SOCK_STREAM, IPPROTO_TCP);
-        if s == INVALID_SOCKET {
-            return None;
-        }
-        let be_index = if_index.to_be();
-        let _ = setsockopt(
-            s,
-            IPPROTO_IP,
-            IP_UNICAST_IF,
-            (&be_index as *const u32).cast(),
-            std::mem::size_of::<u32>() as i32,
-        );
+    // Initialize Winsock before opening the raw socket.
+    drop(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?);
+    let last_error = || Error::from_raw_os_error(unsafe { WSAGetLastError() });
+    let sockaddr = |ip: Ipv4Addr, port: u16| SOCKADDR_IN {
+        sin_family: AF_INET,
+        sin_port: port.to_be(),
+        sin_addr: IN_ADDR { S_un: IN_ADDR_0 { S_addr: u32::from_ne_bytes(ip.octets()) } },
+        sin_zero: [0; 8],
+    };
+    const ADDR_LEN: i32 = std::mem::size_of::<SOCKADDR_IN>() as i32;
 
-        let local_sa = SOCKADDR_IN {
-            sin_family: AF_INET,
-            sin_port: 0,
-            sin_addr: IN_ADDR {
-                S_un: IN_ADDR_0 {
-                    S_addr: u32::from_ne_bytes(local_ip.octets()),
-                },
-            },
-            sin_zero: [0; 8],
-        };
-        if bind(
-            s,
-            (&local_sa as *const SOCKADDR_IN).cast::<SOCKADDR>(),
-            std::mem::size_of::<SOCKADDR_IN>() as i32,
-        ) != 0
-        {
-            closesocket(s);
-            return None;
-        }
-
-        let mut nonblocking: u32 = 1;
-        if ioctlsocket(s, FIONBIO, &mut nonblocking) != 0 {
-            closesocket(s);
-            return None;
-        }
-
-        let remote_sa = SOCKADDR_IN {
-            sin_family: AF_INET,
-            sin_port: target.port().to_be(),
-            sin_addr: IN_ADDR {
-                S_un: IN_ADDR_0 {
-                    S_addr: u32::from_ne_bytes(dst_ip.octets()),
-                },
-            },
-            sin_zero: [0; 8],
-        };
-        let rc = connect(
-            s,
-            (&remote_sa as *const SOCKADDR_IN).cast::<SOCKADDR>(),
-            std::mem::size_of::<SOCKADDR_IN>() as i32,
-        );
-        if rc != 0 {
-            let err = WSAGetLastError();
-            if err != WSAEWOULDBLOCK {
-                closesocket(s);
-                return None;
-            }
-            let mut pfd = WSAPOLLFD {
-                fd: s,
-                events: POLLWRNORM,
-                revents: 0,
-            };
-            let wait_ms = timeout.as_millis().clamp(150, 30_000) as i32;
-            let prc = WSAPoll(&mut pfd, 1, wait_ms);
-            if prc <= 0 || (pfd.revents & POLLWRNORM) == 0 {
-                closesocket(s);
-                return None;
-            }
-            let mut so_err: i32 = 0;
-            let mut so_len: i32 = std::mem::size_of::<i32>() as i32;
-            if getsockopt(
-                s,
-                SOL_SOCKET,
-                SO_ERROR,
-                (&mut so_err as *mut i32).cast(),
-                &mut so_len,
-            ) != 0
-                || so_err != 0
-            {
-                closesocket(s);
-                return None;
-            }
-        }
-
-        let mut blocking: u32 = 0;
-        let _ = ioctlsocket(s, FIONBIO, &mut blocking);
-        Some(std::net::TcpStream::from_raw_socket(s as RawSocket))
+    let raw = unsafe { socket(AF_INET as i32, SOCK_STREAM, IPPROTO_TCP) };
+    if raw == INVALID_SOCKET {
+        return Err(last_error());
     }
+    let stream = unsafe { TcpStream::from_raw_socket(raw as RawSocket) };
+    set_tcp_interface(raw, entry.if_index)?;
+    let local = sockaddr(entry.nic.ip, 0);
+    if unsafe { bind(raw, (&local as *const SOCKADDR_IN).cast::<SOCKADDR>(), ADDR_LEN) } != 0 {
+        return Err(last_error());
+    }
+    stream.set_nonblocking(true)?;
+
+    let remote = sockaddr(*target.ip(), target.port());
+    if unsafe { connect(raw, (&remote as *const SOCKADDR_IN).cast::<SOCKADDR>(), ADDR_LEN) } != 0 {
+        let error = last_error();
+        if error.raw_os_error() != Some(WSAEWOULDBLOCK) {
+            return Err(error);
+        }
+        let mut descriptor = WSAPOLLFD { fd: raw, events: POLLWRNORM, revents: 0 };
+        let wait_ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+        match unsafe { WSAPoll(&mut descriptor, 1, wait_ms) } {
+            0 => return Err(Error::from(ErrorKind::TimedOut)),
+            n if n < 0 => return Err(last_error()),
+            _ => {}
+        }
+        let mut socket_error = 0i32;
+        let mut len = std::mem::size_of::<i32>() as i32;
+        if unsafe {
+            getsockopt(raw, SOL_SOCKET, SO_ERROR, (&mut socket_error as *mut i32).cast(), &mut len)
+        } != 0 {
+            return Err(last_error());
+        }
+        if socket_error != 0 {
+            return Err(Error::from_raw_os_error(socket_error));
+        }
+        if descriptor.revents & POLLWRNORM == 0 {
+            return Err(Error::from(ErrorKind::ConnectionAborted));
+        }
+    }
+
+    stream.set_nonblocking(false)?;
+    Ok(stream)
 }
 
 pub fn nic_from_row(addr: u32, mask: u32) -> Option<Nic> {
@@ -489,7 +513,12 @@ pub fn nics() -> Vec<Nic> {
         *guard = Some((std::time::Instant::now(), entries.clone()));
     }
     if !entries.is_empty() {
-        return entries.into_iter().map(|e| e.nic).collect();
+        let mut networks = std::collections::HashSet::new();
+        return entries
+            .into_iter()
+            .map(|entry| entry.nic)
+            .filter(|nic| networks.insert(nic.network()))
+            .collect();
     }
 
     use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -760,6 +789,26 @@ pub fn text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn tcp_uses_the_best_matching_lan_and_prefers_the_control_interface_on_ties() {
+        let entry = |ip: &str, mask: &str, if_index| {
+            let (addr, mask) = row(ip, mask);
+            WinNicEntry { nic: nic_from_row(addr, mask).unwrap(), if_index }
+        };
+        let entries = [
+            entry("10.2.2.1", "255.0.0.0", 3),
+            entry("10.2.2.2", "255.255.255.0", 7),
+            entry("10.2.2.3", "255.255.255.0", 9),
+        ];
+        let target = Ipv4Addr::new(10, 2, 2, 40);
+        let select = |preferred| tcp_lan_interface(&entries, target, preferred).unwrap().if_index;
+        assert_eq!(select(Some(entries[0].nic.ip)), 7);
+        assert_eq!(select(Some(entries[2].nic.ip)), 9);
+        let routed = Ipv4Addr::new(10, 31, 2, 40);
+        assert_eq!(tcp_lan_interface(&entries[1..], routed, Some(entries[2].nic.ip)).unwrap().if_index, 9);
+    }
 
     fn row(ip: &str, mask: &str) -> (u32, u32) {
         let addr = ip.parse::<Ipv4Addr>().unwrap();

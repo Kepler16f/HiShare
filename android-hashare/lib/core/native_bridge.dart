@@ -18,6 +18,7 @@ class DeviceInfo {
   final int tzOffsetSecs;
   final String versionName;
   final bool autoCheckUpdate;
+  final bool showReceiveLocation;
   final bool autostart;
   final bool minimizeToTray;
 
@@ -36,9 +37,44 @@ class DeviceInfo {
     required this.tzOffsetSecs,
     required this.versionName,
     required this.autoCheckUpdate,
+    this.showReceiveLocation = true,
     this.autostart = false,
     this.minimizeToTray = true,
   });
+}
+
+class SharedFileImport {
+  final List<String> paths;
+  final int failedCount;
+  final bool importing;
+
+  const SharedFileImport(this.paths, {this.failedCount = 0, this.importing = false});
+
+  factory SharedFileImport.fromPlatformValue(Object? value) {
+    final rawPaths = value is Map ? value['paths'] : value;
+    final paths = rawPaths is List
+        ? rawPaths.whereType<String>().where((path) => path.isNotEmpty).toList()
+        : const <String>[];
+    final failed = value is Map ? value['failedCount'] : null;
+    return SharedFileImport(
+      paths,
+      failedCount: failed is int && failed > 0 ? failed : 0,
+      importing: value is Map && value['importing'] == true,
+    );
+  }
+}
+
+class ReceiveExport {
+  final String label;
+  final String? folderUri;
+
+  const ReceiveExport(this.label, [this.folderUri]);
+
+  static ReceiveExport? fromPlatformValue(Object? value) {
+    if (value is! Map || value['label'] is! String) return null;
+    final folder = value['folderUri'];
+    return ReceiveExport(value['label'] as String, folder is String ? folder : null);
+  }
 }
 
 class UpdateCheckResult {
@@ -87,22 +123,20 @@ class UpdateCheckResult {
 
 class NativeBridge {
   static const _channel = MethodChannel('com.hashare.app/native');
-  static const String _desktopFallbackVersion = '0.1.2';
+  static const String _desktopFallbackVersion = '0.1.3';
 
   static Map<String, dynamic>? _winPrefsCache;
 
   static void setHandlers({
-    required void Function(List<String> paths) onSharedFiles,
+    required void Function(SharedFileImport imported) onSharedFiles,
     required void Function(String status, String detail) onUpdateDownloadEvent,
     void Function(int id, bool enabled)? onServiceRequested,
+    void Function()? onLanChanged,
     void Function()? onRequestExit,
   }) {
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'onSharedFiles') {
-        final raw = call.arguments;
-        if (raw is List) {
-          onSharedFiles(raw.map((e) => e.toString()).toList());
-        }
+        onSharedFiles(SharedFileImport.fromPlatformValue(call.arguments));
       } else if (call.method == 'onUpdateDownloadEvent') {
         final raw = call.arguments;
         if (raw is Map) {
@@ -115,6 +149,8 @@ class NativeBridge {
         if (raw is Map && raw['id'] is int) {
           onServiceRequested?.call(raw['id'] as int, raw['enabled'] == true);
         }
+      } else if (call.method == 'onLanChanged') {
+        onLanChanged?.call();
       } else if (call.method == 'onRequestExit') {
         onRequestExit?.call();
       }
@@ -294,6 +330,7 @@ class NativeBridge {
       tzOffsetSecs: (map?['tzOffsetSecs'] as num?)?.toInt() ?? 28800,
       versionName: (map?['versionName'] ?? _desktopFallbackVersion).toString(),
       autoCheckUpdate: map?['autoCheckUpdate'] != false,
+      showReceiveLocation: map?['showReceiveLocation'] != false,
     );
   }
 
@@ -448,6 +485,8 @@ class NativeBridge {
     required String body,
     bool isError = false,
     String? path,
+    String? receiveFolderUri,
+    bool receiveCompleted = false,
   }) async {
     if (Platform.isWindows) {
       try {
@@ -466,6 +505,8 @@ class NativeBridge {
         'body': body,
         'isError': isError,
         if (path != null && path.isNotEmpty) 'path': path,
+        'receiveFolderUri': ?receiveFolderUri,
+        'receiveCompleted': receiveCompleted,
       });
     } catch (_) {}
   }
@@ -649,23 +690,32 @@ class NativeBridge {
     return raw?.map((e) => e.toString()).toList() ?? [];
   }
 
-  static Future<List<String>> takePendingSharedFiles() async {
-    if (Platform.isWindows) return [];
-    final raw =
-        await _channel.invokeListMethod<dynamic>('takePendingSharedFiles');
-    return raw?.map((e) => e.toString()).toList() ?? [];
-  }
+  static Future<SharedFileImport> takePendingSharedFiles() async =>
+      SharedFileImport.fromPlatformValue(
+        await _channel.invokeMethod<Object?>('takePendingSharedFiles'),
+      );
 
-  static Future<List<String?>> exportToPublicDownloads(List<String> paths) async {
+  static Future<List<ReceiveExport?>> exportToPublicDownloads(
+    List<String> paths,
+  ) async {
     if (Platform.isWindows) {
-      return paths;
+      return paths.map(ReceiveExport.new).toList();
     }
-    final exported = await _channel.invokeListMethod<String?>(
+    final exported = await _channel.invokeListMethod<Object?>(
       'exportToPublicDownloads',
       {'paths': paths},
     );
-    return exported ?? [];
+    return exported?.map(ReceiveExport.fromPlatformValue).toList() ?? [];
   }
+
+  static Future<void> setShowReceiveLocation(bool enabled) =>
+      _channel.invokeMethod<void>('setShowReceiveLocation', {'enabled': enabled});
+
+  static Future<bool> openAndroidReceiveLocation([String? folderUri]) async =>
+      await _channel.invokeMethod<bool>('openReceiveLocation', {
+        if (folderUri != null) 'folderUri': folderUri,
+      }) ??
+      false;
 
   static Future<void> copyToClipboard(String text) async {
     if (Platform.isWindows) {

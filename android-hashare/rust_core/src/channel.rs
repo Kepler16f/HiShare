@@ -12,18 +12,18 @@ fn friendly_io(e: &std::io::Error) -> String {
     match e.kind() {
         ErrorKind::TimedOut => return "对方不在线（连接超时）".to_string(),
         ErrorKind::ConnectionRefused => return "对方拒绝连接（端口没开）".to_string(),
-        ErrorKind::ConnectionReset => return "对方中断了分享（连接被重置）".to_string(),
-        ErrorKind::ConnectionAborted => return "连接被中止（网络切换？）".to_string(),
+        ErrorKind::ConnectionReset => return "连接被重置".to_string(),
+        ErrorKind::ConnectionAborted => return "连接被中止".to_string(),
         ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => {
             return "网络不通，检查是否同一局域网".to_string()
         }
         _ => {}
     }
     match e.raw_os_error() {
-        Some(10054) => "对方中断了分享（连接被重置）".to_string(),
+        Some(10054) => "连接被重置".to_string(),
         Some(10060) | Some(10061) => "对方不在线或拒绝连接（超时）".to_string(),
         Some(10048) => "端口已被占用".to_string(),
-        Some(10053) => "连接被本机中止（网络切换？）".to_string(),
+        Some(10053) => "连接被本机中止".to_string(),
         _ => e.to_string(),
     }
 }
@@ -121,27 +121,38 @@ fn tune_socket(stream: &TcpStream) {
 
 impl Channel {
     pub fn connect(ip: &str, port: u16, timeout: Duration) -> Result<Self> {
+        Self::connect_via(ip, port, timeout, None)
+    }
+
+    pub(crate) fn connect_via(
+        ip: &str,
+        port: u16,
+        timeout: Duration,
+        #[allow(unused_variables)] preferred: Option<&str>,
+    ) -> Result<Self> {
         let addr = format!("{ip}:{port}");
-        let sock: std::net::SocketAddr = addr
-            .parse()
-            .map_err(|_| Error::Argument)?;
+        let sock: std::net::SocketAddr = addr.parse().map_err(|_| Error::Argument)?;
         #[cfg(windows)]
-        let bypass_stream = match sock {
-            std::net::SocketAddr::V4(v4) => crate::net::connect_tcp_bypass_vpn(v4, timeout),
+        let lan_stream = match sock {
+            std::net::SocketAddr::V4(v4) => crate::net::connect_tcp_bypass_vpn(
+                v4,
+                timeout,
+                preferred.and_then(|local| local.parse().ok()),
+            ),
             _ => None,
         };
         #[cfg(not(windows))]
-        let bypass_stream: Option<TcpStream> = None;
+        let lan_stream: Option<std::io::Result<TcpStream>> = None;
 
-        let stream = match bypass_stream {
-            Some(s) => s,
-            None => TcpStream::connect_timeout(&sock, timeout).map_err(|e| {
-                let msg = format!("连不上 {ip}:{port}：{}", friendly_io(&e));
-
+        let using_lan = lan_stream.is_some();
+        let stream = lan_stream
+            .unwrap_or_else(|| TcpStream::connect_timeout(&sock, timeout))
+            .map_err(|e| {
+                let route = if using_lan { "经局域网接口" } else { "" };
+                let msg = format!("{route}连不上 {ip}:{port}：{}", friendly_io(&e));
                 crate::trace::channel_fail(ip, port, &msg);
                 Error::Network(msg)
-            })?,
-        };
+            })?;
         tune_socket(&stream);
         Ok(Self {
             stream,
@@ -161,6 +172,10 @@ impl Channel {
     pub fn from_stream(stream: TcpStream, peer: impl Into<String>) -> Result<Self> {
         tune_socket(&stream);
 
+        #[cfg(windows)]
+        if let Err(error) = crate::net::pin_accepted_tcp_to_lan(&stream) {
+            crate::trace::note("chan", &format!("无法固定已接收连接的局域网接口：{error}"));
+        }
         let _ = stream.set_nonblocking(false);
         Ok(Self {
             stream,
@@ -294,10 +309,11 @@ impl Channel {
                     self.rx_bytes += n as u64;
                     filled += n;
                 }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) if transient(&e) => break,
                 Err(e) => {
                     self.close_reason = "read-error";
-                    return Err(Error::Io(format!("接收失败: {}", friendly_io(&e))));
+                    return Err(Error::Network(format!("读取对端回复失败：{}", friendly_io(&e))));
                 }
             }
         }
@@ -429,8 +445,20 @@ impl Channel {
                     &data[..data.len().min(24)]
                 );
             }
+            if self.close_reason != "eof" {
+                return Err(Error::Network(format!(
+                    "等待对端回复超时（收到 {} / {expected} 字节）",
+                    data.len()
+                )));
+            }
+            if data.is_empty() {
+                return Err(Error::Network("对端在回复前关闭了连接".into()));
+            }
             self.close_reason = "truncated";
-            return Err(Error::Truncated);
+            return Err(Error::Network(format!(
+                "对端关闭连接，回复帧被截断（收到 {} / {expected} 字节）",
+                data.len()
+            )));
         }
         crate::trace::wire_frame(&self.label, "rx", &data, self.conn);
         Ok(data)
@@ -674,6 +702,28 @@ impl Listener {
 mod tests {
     use super::*;
     use crate::frame_encode;
+
+    #[test]
+    fn frame_timeout_and_peer_close_are_distinct() {
+        let listener = Listener::bind("127.0.0.1", 0).unwrap();
+        let addr = ("127.0.0.1", listener.port);
+        let mut peer = TcpStream::connect(addr).unwrap();
+        let mut channel = listener.accept(Duration::from_secs(2)).unwrap();
+
+        let timeout = channel.read_channel_frame(Duration::from_millis(40));
+        assert!(matches!(timeout, Err(Error::Network(message)) if message.contains("超时")));
+
+        peer.write_all(&[0, 1, 2]).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let partial = channel.read_channel_frame(Duration::from_secs(2));
+        assert!(matches!(partial, Err(Error::Network(message)) if message.contains("被截断")));
+
+        let peer = TcpStream::connect(addr).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut channel = listener.accept(Duration::from_secs(2)).unwrap();
+        let closed = channel.read_channel_frame(Duration::from_secs(2));
+        assert!(matches!(closed, Err(Error::Network(message)) if message.contains("回复前关闭")));
+    }
 
     #[test]
     fn reads_dfile_frames_in_sequence() {

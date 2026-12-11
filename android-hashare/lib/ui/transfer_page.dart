@@ -473,6 +473,11 @@ class _TransferPageState extends State<TransferPage>
                     _buildDesktopDropHint(context),
                     const SizedBox(height: 14),
                   ],
+                  if (widget.controller.importingSharedFiles ||
+                      widget.controller.sharedImportError != null) ...[
+                    _buildSharedImportStatus(context),
+                    const SizedBox(height: 14),
+                  ],
                   if (snap.activeTransfers.isNotEmpty) ...[
                     _buildSectionHeader(
                       context,
@@ -527,6 +532,11 @@ class _TransferPageState extends State<TransferPage>
               const SizedBox(height: 14),
               if (widget.controller.pendingSharedFiles.isNotEmpty) ...[
                 _buildPendingShareBanner(context),
+                const SizedBox(height: 14),
+              ],
+              if (widget.controller.importingSharedFiles ||
+                  widget.controller.sharedImportError != null) ...[
+                _buildSharedImportStatus(context),
                 const SizedBox(height: 14),
               ],
               if (snap.activeTransfers.isNotEmpty) ...[
@@ -1011,6 +1021,23 @@ class _TransferPageState extends State<TransferPage>
     );
   }
 
+  Widget _buildSharedImportStatus(BuildContext context) {
+    final controller = widget.controller;
+    final theme = Theme.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (controller.importingSharedFiles) ...[
+          const LinearProgressIndicator(),
+          const SizedBox(height: 6),
+          const Text('正在暂存分享文件…'),
+        ],
+        if (controller.sharedImportError case final message?)
+          Text(message, style: TextStyle(color: theme.colorScheme.error)),
+      ],
+    );
+  }
+
   Widget _buildPendingShareBanner(BuildContext context) {
     final files = widget.controller.pendingSharedFiles;
     final cs = Theme.of(context).colorScheme;
@@ -1018,7 +1045,7 @@ class _TransferPageState extends State<TransferPage>
         .take(2)
         .map((p) => p.split(RegExp(r'[/\\]')).last)
         .join('、');
-    final suffix = files.length > 2 ? ' 等 ${files.length} 个文件' : '';
+    final suffix = files.length > 2 ? ' 等 ${files.length} 个项目' : '';
 
     return LiquidGlassCard(
       borderRadius: 20,
@@ -1035,7 +1062,7 @@ class _TransferPageState extends State<TransferPage>
                 Text(
                   Platform.isWindows
                       ? '待发送 ${files.length} 个项目（点击设备发送）'
-                      : '已从系统分享待发送 ${files.length} 个文件',
+                      : '已从系统分享待发送 ${files.length} 个项目',
                   style: TextStyle(
                     color: cs.onPrimaryContainer,
                     fontWeight: FontWeight.w700,
@@ -1058,7 +1085,7 @@ class _TransferPageState extends State<TransferPage>
           IconButton(
             onPressed: widget.controller.clearPendingShared,
             icon: Icon(Icons.close_rounded, color: cs.onPrimaryContainer),
-            tooltip: '取消待发文件',
+            tooltip: '取消待发项目',
           ),
         ],
       ),
