@@ -41,14 +41,17 @@ jobs:
           flutter/tools/gn --android --android-cpu=x86 --runtime-mode=jit_release --no-lto --no-rbe
           out=out/android_jit_release_x86
           grep jit_release "$out/args.gn"
-          ninja -C "$out" -j 4 flutter/shell/platform/android:flutter_shell_native
+          ninja -C "$out" -j 4 flutter/shell/platform/android:flutter_shell_native flutter/shell/platform/android:flutter_shell_java
           llvm-strip -o libflutter.so "$out/libflutter.so" || strip -o libflutter.so "$out/libflutter.so"
           readelf -h libflutter.so | grep 'Intel 80386'
-          cp "$out/args.gn" .
+          cp "$out/args.gn" "$out/flutter_embedding_jit_release.jar" "$out/flutter_patched_sdk/platform_strong.dill" .
+          grep "JIT_RELEASE = true" "$out/gen/flutter/shell/platform/android/io/flutter/BuildConfig.java"
       - uses: actions/upload-artifact@v4
         with:
           name: android-x86-jit-release
           path: |
             sdk/engine/src/libflutter.so
             sdk/engine/src/args.gn
+            sdk/engine/src/flutter_embedding_jit_release.jar
+            sdk/engine/src/platform_strong.dill
           if-no-files-found: error
