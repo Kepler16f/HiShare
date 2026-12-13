@@ -1,0 +1,54 @@
+name: Android x86 JIT release engine
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/android-x86.yml]
+permissions:
+  contents: read
+jobs:
+  engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    env:
+      DEPOT_TOOLS_UPDATE: '0'
+      REV: c197ca5199e9ee5661e865596c9c07294dfab51c
+    steps:
+      - name: Prepare Linux runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git
+          echo "$PWD/depot_tools" >> "$GITHUB_PATH"
+          git init sdk
+          cd sdk
+          git remote add origin https://github.com/flutter/flutter.git
+          git fetch --depth 1 origin "$REV"
+          git checkout --detach FETCH_HEAD
+          cp engine/scripts/standard.gclient .gclient
+      - name: Sync pinned engine dependencies
+        working-directory: sdk
+        run: |
+          for i in 1 2 3; do
+            gclient sync --no-history -j 6 && exit 0
+            sleep 15
+          done
+          exit 1
+      - name: Compile product JIT runtime
+        working-directory: sdk/engine/src
+        run: |
+          df -h /
+          flutter/tools/gn --android --android-cpu=x86 --runtime-mode=jit_release --no-lto --no-rbe
+          out=out/android_jit_release_x86
+          grep jit_release "$out/args.gn"
+          ninja -C "$out" -j 4 flutter/shell/platform/android:flutter_shell_native
+          llvm-strip -o libflutter.so "$out/libflutter.so" || strip -o libflutter.so "$out/libflutter.so"
+          readelf -h libflutter.so | grep 'Intel 80386'
+          cp "$out/args.gn" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-x86-jit-release
+          path: |
+            sdk/engine/src/libflutter.so
+            sdk/engine/src/args.gn
+          if-no-files-found: error
