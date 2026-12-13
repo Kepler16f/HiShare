@@ -16,7 +16,7 @@ jobs:
     steps:
       - name: Prepare Linux runner
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          test -x /usr/bin/ninja || (sudo apt-get update && sudo apt-get install -y ninja-build)
           df -h /
           git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git
           echo "$PWD/depot_tools" >> "$GITHUB_PATH"
@@ -41,7 +41,7 @@ jobs:
           flutter/tools/gn --android --android-cpu=x86 --runtime-mode=jit_release --no-lto --no-rbe
           out=out/android_jit_release_x86
           grep jit_release "$out/args.gn"
-          ninja -C "$out" -j 4 flutter/shell/platform/android:flutter_shell_native flutter/shell/platform/android:flutter_shell_java
+          /usr/bin/ninja -C "$out" -j 4 flutter/shell/platform/android:flutter_shell_native flutter/shell/platform/android:flutter_shell_java
           llvm-strip -o libflutter.so "$out/libflutter.so" || strip -o libflutter.so "$out/libflutter.so"
           readelf -h libflutter.so | grep 'Intel 80386'
           cp "$out/args.gn" "$out/flutter_embedding_jit_release.jar" "$out/flutter_patched_sdk/platform_strong.dill" .
