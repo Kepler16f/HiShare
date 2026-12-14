@@ -270,15 +270,25 @@ pub fn transmit(
 
     let outcome = {
         let mut attempt = 0u32;
+        let known = crate::peers::snapshot().into_iter()
+            .find(|p| p.host == peer_ip && !p.id.is_empty()).map(|p| p.id);
         loop {
             if cancel.flag().load(Ordering::Relaxed) {
                 break Err(Error::Cancelled("已取消发送".into()));
             }
             let mut offered = false;
-            let port = if attempt == 0 { peer_port } else {
-                crate::peers::port_for_host(peer_ip).filter(|p| *p != 0).unwrap_or(peer_port)
-            };
-            let result = send_once(peer_ip, port, paths, display_name, log,
+            let refreshed = if attempt > 0 {
+                crate::peers::snapshot().into_iter().find(|p| {
+                    p.port > 0 && p.accepts && p.seen.elapsed() < Duration::from_secs(10) &&
+                    match &known {
+                        Some(id) => *id == p.id && (pin.is_some() || p.host == peer_ip),
+                        None => p.host == peer_ip,
+                    }
+                })
+            } else { None };
+            let (host,port) = refreshed.as_ref().map(|p| (p.host.as_str(),p.port))
+                .unwrap_or((peer_ip,peer_port));
+            let result = send_once(host, port, paths, display_name, log,
                 &progress, cancel.flag(), pin, &mut offered);
             match result {
                 Err(e)
@@ -288,6 +298,7 @@ pub fn transmit(
                         && !offered =>
                 {
                     attempt += 1;
+                    crate::ffi::hashare_trigger_scan();
                     let wait = RETRY_BACKOFF * attempt;
                     log(&format!(
                         "{e}；{} 秒后自动重试 {attempt}/{MAX_RETRY}",

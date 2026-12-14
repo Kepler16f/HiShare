@@ -36,6 +36,26 @@ jobs:
       - run: flutter pub get
       - if: runner.os == 'Linux'
         run: cargo build --locked --release --manifest-path rust_core/Cargo.toml
+      - if: runner.os == 'Linux'
+        name: Verify pairing, trust list and save options
+        run: |
+          python3 - <<'PY'
+          import ctypes, tempfile, json, os, re
+          lib = ctypes.CDLL('./rust_core/target/release/libhashare_core.so')
+          lib.hashare_poll_state.restype = ctypes.c_char_p
+          with tempfile.TemporaryDirectory() as folder:
+              root = os.fsencode(folder)
+              assert lib.hashare_init(root, root, b'ci', ctypes.c_int64(0)) == 0
+              state = json.loads(lib.hashare_poll_state())
+              key = state['pairing_key']
+              assert re.fullmatch('[0-9a-f]{64}', key)
+              assert re.fullmatch('[0-9A-F]{12}', state['identity_short'])
+              assert lib.hashare_set_trusted(json.dumps([key]).encode()) == 0
+              assert lib.hashare_set_trusted(b'["short"]') == -1
+              assert lib.hashare_set_trusted(b'[]') == 0
+              assert lib.hashare_classify(1) == lib.hashare_classify(0) == 0
+          PY
+      - run: flutter test --no-pub
       - run: flutter build ${{ matrix.os }} --release
       - if: runner.os == 'Linux'
         run: |

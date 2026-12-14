@@ -82,9 +82,11 @@ class HaShareFfi {
   late final _NoArgDart _clearHistory;
 
   HaShareFfi._() {
-    if(Platform.isLinux){
-      _lib=DynamicLibrary.open('${File(Platform.resolvedExecutable).parent.path}/lib/libhashare_core.so');
-    }else if (Platform.isAndroid) {
+    if (Platform.isLinux) {
+      _lib = DynamicLibrary.open(
+        '${File(Platform.resolvedExecutable).parent.path}/lib/libhashare_core.so',
+      );
+    } else if (Platform.isAndroid) {
       _lib = DynamicLibrary.open('libhashare_core.so');
     } else if (Platform.isWindows) {
       _lib = DynamicLibrary.open('hashare_core.dll');
@@ -312,12 +314,22 @@ class HaShareFfi {
 
   int cancelSend() => _cancelSend();
 
-  void setTrusted(Iterable<String> keys){
-    final data=jsonEncode(keys.toList()).toNativeUtf8();
-    try{
-      final rc=_lib.lookupFunction<_StrArgNative,_StrArgDart>('hashare_set_trusted')(data);
-      if(rc!=0) throw StateError('可信公钥无效');
-    }finally{malloc.free(data);}
+  void classify(bool enabled) {
+    _lib.lookupFunction<_IntArgNative, _IntArgDart>('hashare_classify')(
+      enabled ? 1 : 0,
+    );
+  }
+
+  void setTrusted(Iterable<String> keys) {
+    final data = jsonEncode(keys.toList()).toNativeUtf8();
+    try {
+      final rc = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+        'hashare_set_trusted',
+      )(data);
+      if (rc != 0) throw StateError('可信公钥无效');
+    } finally {
+      malloc.free(data);
+    }
   }
 
   int sendFiles({
@@ -327,7 +339,9 @@ class HaShareFfi {
     required List<String> paths,
   }) {
     final pHost = host.toNativeUtf8();
-    final pPaths = jsonEncode(pin==null?paths:{'paths':paths,'pin':pin}).toNativeUtf8();
+    final pPaths = jsonEncode(
+      pin == null ? paths : {'paths': paths, 'pin': pin},
+    ).toNativeUtf8();
     try {
       return _sendFiles(pHost, port, pPaths);
     } finally {

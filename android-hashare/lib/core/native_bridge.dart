@@ -169,12 +169,14 @@ class NativeBridge {
   // Windows 桌面端本地持久化辅助（%LOCALAPPDATA%\hAshare\prefs.json）
   // ---------------------------------------------------------------------------
 
-  static bool get _desktop=>Platform.isWindows||Platform.isLinux;
+  static bool get _desktop => Platform.isWindows || Platform.isLinux;
 
   static String _winDataDir() {
-    if(Platform.isLinux){
-      final base=Platform.environment['XDG_DATA_HOME']??'${Platform.environment["HOME"]}/.local/share';
-      return (Directory('$base/hashare')..createSync(recursive:true)).path;
+    if (Platform.isLinux) {
+      final base =
+          Platform.environment['XDG_DATA_HOME'] ??
+          '${Platform.environment["HOME"]}/.local/share';
+      return (Directory('$base/hashare')..createSync(recursive: true)).path;
     }
     final base =
         Platform.environment['LOCALAPPDATA'] ??
@@ -188,9 +190,9 @@ class NativeBridge {
   }
 
   static String _winDefaultRecvDir() {
-    if(Platform.isLinux){
-      final path='${Platform.environment["HOME"]}/Downloads/hAshare';
-      return (Directory(path)..createSync(recursive:true)).path;
+    if (Platform.isLinux) {
+      final path = '${Platform.environment["HOME"]}/Downloads/hAshare';
+      return (Directory(path)..createSync(recursive: true)).path;
     }
     final profile =
         Platform.environment['USERPROFILE'] ?? Directory.current.path;
@@ -216,7 +218,7 @@ class NativeBridge {
       } catch (_) {}
     }
 
-    if(Platform.isLinux) return _winPrefsCache = <String,dynamic>{};
+    if (Platform.isLinux) return _winPrefsCache = <String, dynamic>{};
     // 首次运行 hAshare 桌面端时，尝试温和迁移旧版 HiShare 的跨网段开关与已保存目标设备
     final migrated = <String, dynamic>{};
     try {
@@ -304,7 +306,9 @@ class NativeBridge {
         if (!d.existsSync()) d.createSync(recursive: true);
       } catch (_) {}
       final savedName = (prefs['customDeviceName'] ?? '').toString().trim();
-      final hostName = Platform.isLinux ? Platform.localHostname : (Platform.environment['COMPUTERNAME'] ?? '').trim();
+      final hostName = Platform.isLinux
+          ? Platform.localHostname
+          : (Platform.environment['COMPUTERNAME'] ?? '').trim();
       final deviceName = savedName.isNotEmpty
           ? savedName
           : (hostName.isNotEmpty ? hostName : 'hAshare Windows');
@@ -668,6 +672,9 @@ class NativeBridge {
       }) ??
       false;
 
+  static Future<void> transferSettled(int id, bool running) =>
+      _channel.invokeMethod('transferSettled', {'id': id, 'running': running});
+
   static Future<void> reportAndroidService({
     required int id,
     required bool running,
@@ -719,14 +726,15 @@ class NativeBridge {
       );
 
   static Future<List<ReceiveExport?>> exportToPublicDownloads(
-    List<String> paths,
-  ) async {
+    List<String> paths, {
+    bool classify = false,
+  }) async {
     if (_desktop) {
       return paths.map(ReceiveExport.new).toList();
     }
     final exported = await _channel.invokeListMethod<Object?>(
       'exportToPublicDownloads',
-      {'paths': paths},
+      {'paths': paths, 'classify': classify},
     );
     return exported?.map(ReceiveExport.fromPlatformValue).toList() ?? [];
   }
@@ -837,9 +845,16 @@ class NativeBridge {
             if (raw is! Map) continue;
             final name = (raw['name'] ?? '').toString();
             final low = name.toLowerCase();
-            final arch=Abi.current()==Abi.windowsArm64||Abi.current()==Abi.linuxArm64?'arm64':'x64';
-            final os=Platform.isLinux?'linux':'windows';
-            if(low.contains('$os-$arch') && (low.endsWith('.exe')||low.endsWith('.zip')||low.endsWith('.tar.gz'))) {
+            final arch =
+                Abi.current() == Abi.windowsArm64 ||
+                    Abi.current() == Abi.linuxArm64
+                ? 'arm64'
+                : 'x64';
+            final os = Platform.isLinux ? 'linux' : 'windows';
+            if (low.contains('$os-$arch') &&
+                (low.endsWith('.exe') ||
+                    low.endsWith('.zip') ||
+                    low.endsWith('.tar.gz'))) {
               pkgName = name;
               pkgUrl = (raw['browser_download_url'] ?? '').toString();
               pkgSize = (raw['size'] as num?)?.toInt() ?? 0;
@@ -900,6 +915,9 @@ class NativeBridge {
     );
     return map ?? {'ok': false, 'message': '启动下载失败'};
   }
+
+  static Future<String?> scanPair(bool gallery) =>
+      _channel.invokeMethod<String>('scanPair', {'gallery': gallery});
 
   static Future<String?> stagingRoot() =>
       _channel.invokeMethod<String>('stagingRoot');

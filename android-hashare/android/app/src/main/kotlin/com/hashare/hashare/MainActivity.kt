@@ -49,6 +49,7 @@ class MainActivity : FlutterActivity() {
     private var methodChannel: MethodChannel? = null
     private var pendingPickResult: MethodChannel.Result? = null
     private var pendingDirResult: MethodChannel.Result? = null
+    private val pairScanner = PairScanner(this)
     private val pendingP2pPermCallbacks = mutableListOf<(Boolean) -> Unit>()
     private var activeDownloadId: Long = -1L
     private var activeDownloadFile: File? = null
@@ -112,6 +113,7 @@ class MainActivity : FlutterActivity() {
             }
             downloadReceiverRegistered = false
         }
+        pairScanner.close()
         super.onDestroy()
     }
 
@@ -223,6 +225,7 @@ class MainActivity : FlutterActivity() {
                     result.success(enqueueBackgroundApkDownload(url, fileName))
                 }
 
+                "scanPair" -> pairScanner.start(call.argument<Boolean>("gallery") == true, result)
                 "clipboardImage" -> {
                     val uri = runCatching {
                         getSystemService(android.content.ClipboardManager::class.java)
@@ -587,6 +590,7 @@ class MainActivity : FlutterActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (pairScanner.consume(requestCode, resultCode, data)) return
         if (requestCode == REQ_PICK_FILES) {
             val res = pendingPickResult
             pendingPickResult = null

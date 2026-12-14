@@ -193,7 +193,7 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
             "exportToPublicDownloads" -> {
                 val paths = call.argument<List<String>>("paths") ?: emptyList()
                 Thread {
-                    val exported = exportFilesToDownloads(paths)
+                    val exported = exportFilesToDownloads(paths, call.argument<Boolean>("classify")==true)
                     mainHandler.post { result.success(exported) }
                 }.start()
             }
@@ -206,7 +206,7 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
             }
 
             "openReceiveLocation" -> {
-                val folder = call.argument<String>("folderUri")?.let(Uri::parse)
+                val folder = call.argument<String>("folderUri")?.takeIf { it.isNotBlank() }?.let(Uri::parse)
                     ?: configuredReceiveFolder()
                 val activity = ShareEngine.visibleActivity
                 result.success(activity != null && ReceiveLocation.open(activity, folder))
@@ -224,7 +224,7 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
                 val body = call.argument<String>("body") ?: ""
                 val isError = call.argument<Boolean>("isError") ?: false
                 val path = call.argument<String>("path") ?: ""
-                val folder = call.argument<String>("receiveFolderUri")?.let(Uri::parse)
+                val folder = call.argument<String>("receiveFolderUri")?.let { if(it.isBlank()) configuredReceiveFolder() else Uri.parse(it) }
                 val showInApp = call.argument<Boolean>("receiveCompleted") == true &&
                     ShareEngine.visibleActivity != null
                 if (!showInApp) {
@@ -474,9 +474,9 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
         return primary
     }
 
-    private fun defaultReceiveFolder(): Uri = DocumentsContract.buildDocumentUri(
+    private fun defaultReceiveFolder(suffix:String=""): Uri = DocumentsContract.buildDocumentUri(
         "com.android.externalstorage.documents",
-        "primary:${Environment.DIRECTORY_DOWNLOADS}/hAshare"
+        "primary:${Environment.DIRECTORY_DOWNLOADS}/hAshare$suffix"
     )
 
     private fun configuredReceiveFolder(): Uri {
@@ -488,7 +488,21 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
         }.getOrElse { defaultReceiveFolder() }
     }
 
-    private fun exportFilesToDownloads(paths: List<String>): List<Map<String, String>?> {
+    private fun categoryDir(tree: Uri, parent: Uri, name: String): Uri {
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getDocumentId(parent))
+        val projection = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE)
+        contentResolver.query(children, projection, null, null, null)?.use { c ->
+            while (c.moveToNext()) {
+                if (c.getString(1) == name && c.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR)
+                    return DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0))
+            }
+        }
+        return DocumentsContract.createDocument(contentResolver, parent,
+            DocumentsContract.Document.MIME_TYPE_DIR, name) ?: throw IOException("无法创建分类目录")
+    }
+
+    private fun exportFilesToDownloads(paths: List<String>, classify: Boolean): List<Map<String, String>?> {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val customTreeStr = prefs.getString(KEY_CUSTOM_SAVE_TREE_URI, null)
         val customLabel = prefs.getString(KEY_CUSTOM_SAVE_LABEL, null) ?: "自定义目录"
@@ -497,11 +511,22 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
             if (!src.isFile) return@map null
             try {
                 val ext = src.extension.lowercase()
+                val category = if (!classify) "" else when(ext) {
+                    "jpg","jpeg","png","heic","webp","gif","bmp","avif" -> "图片"
+                    "mp4","mkv","mov","avi","webm","m4v" -> "视频"
+                    "mp3","wav","flac","ogg","m4a","aac" -> "音频"
+                    "pdf","txt","doc","docx","ppt","pptx","xls","xlsx","md","csv" -> "文档"
+                    "apk","exe","msi","deb","rpm","dmg" -> "安装包"
+                    "zip","7z","tar","gz","rar","xz" -> "压缩包"
+                    else -> "其他"
+                }
+                val suffix = if (category.isEmpty()) "" else "/$category"
                 val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
                 if (!customTreeStr.isNullOrBlank()) {
                     val treeUri = Uri.parse(customTreeStr)
                     val parentDocId = DocumentsContract.getTreeDocumentId(treeUri)
-                    val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+                    val root = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+                    val parentUri = if (classify) categoryDir(treeUri,root,category) else root
                     val created = DocumentsContract.createDocument(contentResolver, parentUri, mime, src.name)
                     if (created != null) {
                         try {
@@ -511,7 +536,7 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
                             throw e
                         }
                         return@map mapOf(
-                            "label" to "$customLabel/${queryDisplayName(created) ?: src.name}",
+                            "label" to "$customLabel$suffix/${queryDisplayName(created) ?: src.name}",
                             "folderUri" to parentUri.toString()
                         )
                     }
@@ -520,7 +545,7 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
                     val values = ContentValues().apply {
                         put(MediaStore.Downloads.DISPLAY_NAME, src.name)
                         put(MediaStore.Downloads.MIME_TYPE, mime)
-                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/hAshare")
+                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/hAshare$suffix")
                         put(MediaStore.Downloads.IS_PENDING, 1)
                     }
                     val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
@@ -536,17 +561,19 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
                         throw e
                     }
                     mapOf(
-                        "label" to "Download/hAshare/${queryDisplayName(uri) ?: src.name}",
-                        "folderUri" to defaultReceiveFolder().toString()
+                        "label" to "Download/hAshare$suffix/${queryDisplayName(uri) ?: src.name}",
+                        "folderUri" to defaultReceiveFolder(suffix).toString()
                     )
                 } else {
                     @Suppress("DEPRECATION")
-                    val dlDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "hAshare")
+                    val dlDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "hAshare$suffix")
                     dlDir.mkdirs()
-                    val dst = File(dlDir, src.name)
+                    var dst = File(dlDir, src.name)
+                    var index = 1
+                    while (!dst.createNewFile()) dst = File(dlDir, "${index++}-${src.name}")
                     FileInputStream(src).use { inp -> FileOutputStream(dst).use { out -> inp.copyTo(out, 65536) } }
                     MediaScannerConnection.scanFile(this, arrayOf(dst.absolutePath), arrayOf(mime), null)
-                    mapOf("label" to dst.absolutePath, "folderUri" to defaultReceiveFolder().toString())
+                    mapOf("label" to dst.absolutePath, "folderUri" to defaultReceiveFolder(suffix).toString())
                 }
             } catch (_: Exception) {
                 null

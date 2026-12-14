@@ -87,11 +87,18 @@ internal object ShareEngine {
     private fun sharedImportResult(paths: List<String>, failedCount: Int) =
         mapOf("paths" to paths, "failedCount" to failedCount, "importing" to (activeShareImports > 0))
 
-    fun setCoreEnabled(enabled: Boolean) {
-        if (coreEnabled == enabled) return
+    fun setCoreEnabled(enabled: Boolean, forceReport: Boolean = false) {
+        if (coreEnabled == enabled && !forceReport) return
         coreEnabled = enabled
         requestId++
         if (coreReady) notifyCore()
+    }
+
+    fun checkRunning(id: Int, running: Boolean) {
+        if (coreReady && coreEnabled && requestId == id &&
+            (!running || !ShareForegroundService.isServiceRunning)) {
+            setCoreEnabled(true, forceReport = true)
+        }
     }
 
     private fun notifyCore() {
@@ -109,6 +116,11 @@ internal object ShareEngine {
                 val enabled = call.argument<Boolean>("enabled") == true
                 result.success(if (enabled) ShareForegroundService.requestStart(platform)
                     else ShareForegroundService.requestStop(platform))
+            }
+            "transferSettled" -> {
+                ShareForegroundService.afterTransfer(platform, call.argument<Int>("id") ?: -1,
+                    call.argument<Boolean>("running") == true)
+                result.success(null)
             }
             "reportShareService" -> {
                 if (call.argument<Int>("id") == requestId) {

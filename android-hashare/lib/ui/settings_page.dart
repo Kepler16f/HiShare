@@ -325,7 +325,7 @@ class SettingsPage extends StatelessWidget {
         SwitchListTile(
           secondary: const Icon(Icons.bolt_rounded),
           title: const Text('自动接收文件'),
-          subtitle: const Text('开启后跳过 30 秒确认弹窗直接保存来件'),
+          subtitle: const Text('对所有设备生效。仅信任指定设备时，请关闭此项并到首页扫码配对。'),
           value: snap.autoAccept,
           onChanged: controller.setAutoAccept,
         ),
@@ -356,6 +356,14 @@ class SettingsPage extends StatelessWidget {
             ],
           ),
           onTap: controller.pickSaveDirectory,
+        ),
+        const Divider(height: 1),
+        SwitchListTile(
+          secondary: const Icon(Icons.folder_copy_outlined),
+          title: const Text('按文件类型分类保存'),
+          subtitle: const Text('在接收目录内按图片、文档、视频等类型分文件夹保存'),
+          value: controller.classify,
+          onChanged: controller.setClassify,
         ),
         if (Platform.isAndroid) ...[
           const Divider(height: 1),

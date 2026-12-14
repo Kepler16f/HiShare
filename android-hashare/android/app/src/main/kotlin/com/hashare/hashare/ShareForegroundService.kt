@@ -29,7 +29,7 @@ class ShareForegroundService : Service() {
         const val NOTIFICATION_ID = 5684
         private const val ACTION_START = "com.hashare.hashare.START"
         private const val ACTION_STOP = "com.hashare.hashare.STOP"
-        private const val START_TIMEOUT_MS = 20_000L
+        private const val START_TIMEOUT_MS = 30_000L
         private const val KEY_SHARING_ENABLED = "sharing_enabled"
 
         var isServiceRunning = false
@@ -37,8 +37,26 @@ class ShareForegroundService : Service() {
         var isServiceRequested = false
             private set
         private var startPending = false
+        private var lastRecovery = 0L
         private var tileStartPending = false
         private var activeService: ShareForegroundService? = null
+
+        // The process can be recreated for a tile bind before START_STICKY redelivery.
+        fun restoreIfNeeded(context: Context) {
+            if (!isServiceRequested && !startPending && activeService == null &&
+                sharingPrefs(context).getBoolean(KEY_SHARING_ENABLED, false)) {
+                requestStart(context)
+            }
+        }
+
+        fun afterTransfer(context: Context, request: Int, running: Boolean) {
+            if (!sharingPrefs(context).getBoolean(KEY_SHARING_ENABLED, false)) return
+            restoreIfNeeded(context)
+            if (activeService != null && isServiceRequested) {
+                ShareEngine.checkRunning(request, running)
+                ShareTileService.requestSync()
+            }
+        }
 
         fun startForActivity(context: Context) {
             if (sharingPrefs(context).getBoolean(KEY_SHARING_ENABLED, true)) {
@@ -159,8 +177,9 @@ class ShareForegroundService : Service() {
         acquireLocks()
         try {
             ShareEngine.get(this)
-            ShareEngine.setCoreEnabled(true)
+            ShareEngine.setCoreEnabled(true, forceReport = !isServiceRunning)
             watchLanChanges()
+            mainHandler.removeCallbacks(startTimedOut)
             mainHandler.postDelayed(startTimedOut, START_TIMEOUT_MS)
         } catch (_: RuntimeException) {
             failStart()
@@ -175,8 +194,16 @@ class ShareForegroundService : Service() {
         if (activeService === this) {
             activeService = null
             isServiceRunning = false
+            val interrupted = isServiceRequested && !startPending
             if (!startPending) isServiceRequested = false
-            ShareEngine.setCoreEnabled(false)
+            if (!startPending) ShareEngine.setCoreEnabled(false)
+            // Explicit stops and failed starts clear the request before destruction.
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (interrupted && (lastRecovery == 0L || now - lastRecovery > 30_000L)) {
+                lastRecovery = now
+                val app = applicationContext
+                mainHandler.postDelayed({ restoreIfNeeded(app) }, 900L)
+            }
             ShareTileService.requestSync()
         }
         releaseLocks()
@@ -196,6 +223,7 @@ class ShareForegroundService : Service() {
 
     private fun failStart() {
         isServiceRequested = false
+        sharingPrefs(this).edit().putBoolean(KEY_SHARING_ENABLED, false).apply()
         stopSharing()
     }
 

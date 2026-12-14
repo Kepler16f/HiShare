@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 
 import 'hashare_ffi.dart';
 import 'models.dart';
+import 'pairing.dart';
 import 'native_bridge.dart';
 
 class RecentSavedFile {
@@ -37,6 +38,95 @@ class AppController extends ChangeNotifier {
   List<HistoryRecord> history = [];
   List<Map<String, String>> lanInterfaces = [];
   List<String> pendingSharedFiles = [];
+  final queue = <SendAttempt>[];
+  final _pins = <SendAttempt, String>{};
+  bool classify = false;
+  late File _options;
+  final paired = <String, PairCard>{};
+  final trusted = <String>{};
+
+  void _applyOptions() {
+    _ffi.setTrusted(trusted);
+    if (!Platform.isAndroid) _ffi.classify(classify);
+  }
+
+  void _loadOptions(String dir) {
+    _options = File('$dir/transfer-options.json');
+    try {
+      if (_options.existsSync()) {
+        final prefs = jsonDecode(_options.readAsStringSync());
+        classify = prefs['classify'] == true;
+        for (final item in prefs['devices'] as List) {
+          final card = PairCard.parse(item['uri']);
+          if (card == null) continue;
+          paired[card.id] = card;
+          if (item['auto'] == true) trusted.add(card.key);
+        }
+      }
+    } catch (_) {
+      paired.clear();
+      trusted.clear();
+    }
+    _applyOptions();
+  }
+
+  void _persistOptions() {
+    try {
+      final tmp = File('${_options.path}.tmp');
+      tmp.writeAsStringSync(
+        jsonEncode({
+          'classify': classify,
+          'devices': [
+            for (final card in paired.values)
+              {'uri': card.encode(), 'auto': trusted.contains(card.key)},
+          ],
+        }),
+        flush: true,
+      );
+      tmp.renameSync(_options.path);
+    } on FileSystemException {
+      onBannerMessage?.call('设置未能写入，重启后请重新核对信任列表', true);
+    }
+    _applyOptions();
+    notifyListeners();
+  }
+
+  void setClassify(bool enabled) {
+    classify = enabled;
+    _persistOptions();
+  }
+
+  Future<void> pair(PairCard card, bool auto) async {
+    if (card.key == snapshot.pairingKey) {
+      onBannerMessage?.call('不能添加本机', true);
+      return;
+    }
+    for (final old in paired.values.toList()) {
+      if (old.id == card.id || old.host == card.host || old.key == card.key) {
+        trusted.remove(old.key);
+        paired.remove(old.id);
+      }
+    }
+    paired[card.id] = card;
+    if (auto) trusted.add(card.key);
+    _persistOptions();
+    await saveOrUpdateDevice(
+      id: card.id,
+      name: card.name,
+      host: card.host,
+      port: card.port,
+      customName: false,
+    );
+    _ffi.pingIp(card.host);
+  }
+
+  void forgetPair(String id) {
+    final old = paired.remove(id);
+    if (old == null) return;
+    trusted.remove(old.key);
+    _persistOptions();
+  }
+
   bool importingSharedFiles = false;
   String? sharedImportError;
   List<RecentSavedFile> recentSaved = [];
@@ -134,6 +224,7 @@ class AppController extends ChangeNotifier {
         deviceName: info.deviceName,
         tzOffsetSecs: info.tzOffsetSecs,
       );
+      _loadOptions(info.dataDir);
       _ffi.setUdpPort(configuredUdpPort);
       _ffi.setCampusMode(info.campusMode);
 
@@ -361,6 +452,7 @@ class AppController extends ChangeNotifier {
         if (dev.matchesExactId(p)) return p;
       }
     }
+    if (paired.containsKey(dev.id)) return null;
     for (final p in peers) {
       if (!dev.matchesName(p)) continue;
       final claimedByOther = savedDevices.any(
@@ -405,6 +497,7 @@ class AppController extends ChangeNotifier {
     );
     if (idx >= 0) {
       final removed = savedDevices[idx];
+      forgetPair(removed.id);
       savedDevices = List<SavedDevice>.from(savedDevices)..removeAt(idx);
       notifyListeners();
       await _persistSavedDevices();
@@ -491,6 +584,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> removeSavedDevice(SavedDevice dev) async {
+    forgetPair(dev.id);
     savedDevices = savedDevices
         .where(
           (d) =>
@@ -537,6 +631,7 @@ class AppController extends ChangeNotifier {
           }
         }
       }
+      if (match == null && paired.containsKey(dev.id)) continue;
       if (match == null) {
         for (final p in peers) {
           if (!dev.matchesName(p)) continue;
@@ -931,6 +1026,7 @@ class AppController extends ChangeNotifier {
         ...pendingSharedFiles,
         ...?_sending?.paths,
         for (final job in failedSends) ...job.paths,
+        for (final job in queue) ...job.paths,
       ];
       if (held.any((p) => File(p).parent.path == path)) continue;
       try {
@@ -969,6 +1065,7 @@ class AppController extends ChangeNotifier {
   void discardFailure(SendAttempt job) {
     failedSends.remove(job);
     _recipients.remove(job);
+    _pins.remove(job);
     unawaited(_release(job.paths));
     notifyListeners();
   }
@@ -995,15 +1092,14 @@ class AppController extends ChangeNotifier {
       onBannerMessage?.call('原文件已失效，请重新选择', true);
       return;
     }
+    failedSends.remove(job);
     final error = await sendToPeer(
       host: job.host,
       port: job.port,
       explicitPaths: job.paths,
+      fingerprint: _pins[job],
     );
-    if (error == null) {
-      failedSends.remove(job);
-      notifyListeners();
-    } else {
+    if (error != null) {
       onBannerMessage?.call(error, true);
     }
   }
@@ -1020,8 +1116,8 @@ class AppController extends ChangeNotifier {
     required String host,
     required int port,
     List<String>? explicitPaths,
+    String? fingerprint,
   }) async {
-    if (_sending != null) return '请等待当前发送结束';
     List<String> paths = explicitPaths ?? [];
     if (paths.isEmpty && importingSharedFiles) {
       return '正在暂存分享文件，请稍候再发送';
@@ -1035,46 +1131,77 @@ class AppController extends ChangeNotifier {
     }
     if (paths.isEmpty) return null;
 
-    var resolvedPort = port;
+    final job = (host: host, port: port, paths: paths);
+    final known = savedDevices
+        .where((d) => d.host == host && paired.containsKey(d.id))
+        .firstOrNull;
+    final pin = fingerprint ?? paired[known?.id]?.key;
+    if (pin != null) _pins[job] = pin;
     for (final p in snapshot.peers) {
-      if (p.host == host && p.online && p.port > 0) {
-        resolvedPort = p.port;
+      if (p.host == host && p.online && p.id.isNotEmpty) {
+        _recipients[job] = p.id;
         break;
       }
     }
-
-    if (_sending != null) {
-      if (!usesPendingFiles && explicitPaths == null) {
-        pendingSharedFiles = [...pendingSharedFiles, ...paths];
-        notifyListeners();
-      }
-      return '请等待当前发送结束';
-    }
-    final rc = _ffi.sendFiles(host: host, port: resolvedPort, paths: paths);
-    if (rc != 0) {
-      if (!usesPendingFiles && explicitPaths == null) {
-        pendingSharedFiles = [...pendingSharedFiles, ...paths];
-        notifyListeners();
-      }
-      return '启动发送失败（错误码 $rc）';
-    }
-    _sending = (host: host, port: resolvedPort, paths: paths);
-    for (final p in snapshot.peers) {
-      if (p.online && p.host == host && p.id.isNotEmpty) {
-        _recipients[_sending!] = p.id;
-        break;
-      }
-    }
+    queue.add(job);
     if (usesPendingFiles) clearPendingShared();
-    return null;
+    if (_sending != null) {
+      onBannerMessage?.call('已加入队列，前面还有 ${queue.length} 项', false);
+    }
+    return _advance();
+  }
+
+  void removeQueued(SendAttempt job) {
+    if (!queue.remove(job)) return;
+    _recipients.remove(job);
+    _pins.remove(job);
+    unawaited(_release(job.paths));
+    notifyListeners();
+  }
+
+  String? _advance() {
+    String? lastError;
+    while (_sending == null && queue.isNotEmpty) {
+      final job = queue.removeAt(0);
+      final expected = _recipients[job];
+      final live = snapshot.peers
+          .where((p) => p.online && p.host == job.host)
+          .firstOrNull;
+      final changed =
+          expected != null &&
+          live != null &&
+          live.id.isNotEmpty &&
+          live.id != expected;
+      final rc = changed
+          ? -6
+          : _ffi.sendFiles(
+              host: job.host,
+              port: live != null && live.port > 0 ? live.port : job.port,
+              paths: job.paths,
+              pin: _pins[job],
+            );
+      if (rc == 0) {
+        _sending = job;
+        break;
+      }
+      failedSends.insert(0, job);
+      lastError = changed
+          ? '目标设备已改变，请重新选择'
+          : rc == -5
+          ? '原文件已失效，请重新选择'
+          : '启动发送失败（错误码 $rc）';
+    }
+    notifyListeners();
+    return lastError;
   }
 
   final _exporting = <String>{};
   Future<void> reExport(RecentSavedFile f) async {
     if (!_exporting.add(f.localPath)) return;
     try {
-      final result = (await NativeBridge.exportToPublicDownloads([f.localPath]))
-          .firstOrNull;
+      final result = (await NativeBridge.exportToPublicDownloads([
+        f.localPath,
+      ], classify: classify)).firstOrNull;
       final index = recentSaved.indexOf(f);
       if (result == null) throw StateError('export');
       if (index >= 0) {
@@ -1199,6 +1326,20 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> _handleEvent(CoreEvent ev) async {
+    if (Platform.isAndroid &&
+        const {
+          'send_ok',
+          'send_err',
+          'recv_ok',
+          'recv_err',
+        }.contains(ev.kind)) {
+      unawaited(
+        NativeBridge.transferSettled(
+          _androidServiceRequestId,
+          snapshot.running,
+        ),
+      );
+    }
     final job = _sending;
     if (job != null && (ev.kind == 'send_ok' || ev.kind == 'send_err')) {
       _sending = null;
@@ -1206,9 +1347,11 @@ class AppController extends ChangeNotifier {
         failedSends.insert(0, job);
       } else {
         _recipients.remove(job);
+        _pins.remove(job);
         unawaited(_release(job.paths));
       }
-      notifyListeners();
+      final issue = _advance();
+      if (issue != null) onBannerMessage?.call(issue, true);
     }
     String? receiveFolderUri;
     if (ev.kind == 'clip' && ev.clipText != null) {
@@ -1217,13 +1360,18 @@ class AppController extends ChangeNotifier {
     if (ev.kind == 'recv_ok' && ev.savedPaths.isNotEmpty) {
       final exported = await NativeBridge.exportToPublicDownloads(
         ev.savedPaths,
+        classify: classify,
       );
+      final folders = exported
+          .map((e) => e?.folderUri)
+          .whereType<String>()
+          .toSet();
       for (var i = 0; i < ev.savedPaths.length; i++) {
         final p = ev.savedPaths[i];
         final name = p.split(RegExp(r'[/\\]')).last;
         final exp = i < exported.length ? exported[i] : null;
         if (Platform.isAndroid) {
-          receiveFolderUri ??= exp?.folderUri;
+          receiveFolderUri ??= folders.length > 1 ? '' : exp?.folderUri;
         }
         recentSaved.insert(
           0,
@@ -1255,7 +1403,8 @@ class AppController extends ChangeNotifier {
       if (ev.kind == 'recv_ok') {
         if (ev.savedPaths.length == 1) {
           targetPath = ev.savedPaths.first;
-        } else if ((Platform.isWindows || Platform.isLinux) && recvDirPath.isNotEmpty) {
+        } else if ((Platform.isWindows || Platform.isLinux) &&
+            recvDirPath.isNotEmpty) {
           targetPath = recvDirPath;
         }
       }

@@ -375,7 +375,7 @@ class EngineSnapshot {
     required this.deepScanTotal,
     required this.localIps,
     required this.identityShort,
-    this.pairingKey='',
+    this.pairingKey = '',
     required this.peers,
     required this.pendingConfirm,
     this.pendingP2p,
@@ -451,7 +451,7 @@ class EngineSnapshot {
       deepScanDone: (j['deep_scan_done'] as num?)?.toInt() ?? 0,
       deepScanTotal: (j['deep_scan_total'] as num?)?.toInt() ?? 0,
       localIps: rawIps.map((e) => e.toString()).toList(),
-      pairingKey:(j['pairing_key']??'').toString(),
+      pairingKey: (j['pairing_key'] ?? '').toString(),
       identityShort: (j['identity_short'] ?? '').toString(),
       peers: peers,
       pendingConfirm: confirmMap is Map<String, dynamic>
