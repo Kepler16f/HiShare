@@ -67,6 +67,7 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
 
     fun handleMethod(call: MethodCall, result: MethodChannel.Result): Boolean {
         when (call.method) {
+            "stagingRoot" -> result.success(File(cacheDir, "send_staging").apply { mkdirs() }.absolutePath)
             "getDeviceInfo" -> {
                 val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 if (prefs.contains("receive_browser")) prefs.edit().remove("receive_browser").apply()
@@ -104,7 +105,7 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
                         "liquidGlassMode" to liquidGlassMode,
                         "savedDevicesJson" to savedDevicesJson,
                         "tzOffsetSecs" to tzOffsetSecs,
-                        "versionName" to (pkgInfo?.versionName ?: "0.1.3"),
+                        "versionName" to (pkgInfo?.versionName ?: "0.2.0"),
                         "autoCheckUpdate" to autoCheckUpdate,
                         "showReceiveLocation" to prefs.getBoolean(KEY_SHOW_RECEIVE_LOCATION, true)
                     )

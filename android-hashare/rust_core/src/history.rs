@@ -78,6 +78,8 @@ fn resolve_peer_display(raw: &str) -> String {
     host_only.to_string()
 }
 
+pub(crate) static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn record(
     direction: &str,
     peer: &str,
@@ -90,7 +92,7 @@ pub fn record(
     let path = log_path();
     let display_peer = resolve_peer_display(peer);
 
-    static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);

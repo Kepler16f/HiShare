@@ -22,13 +22,16 @@ class RecentSavedFile {
   });
 }
 
+typedef SendAttempt = ({String host, int port, List<String> paths});
+
 class AppController extends ChangeNotifier {
   static const String projectRepo = 'Kepler16f/HiShare';
   static const String projectRepoUrl = 'https://github.com/Kepler16f/HiShare';
-  static const String upstreamRepoUrl = 'https://github.com/SoulLinkIly/HiShare';
+  static const String upstreamRepoUrl =
+      'https://github.com/SoulLinkIly/HiShare';
   static const String developerName = 'Kepler16f';
 
-  final HaShareFfi _ffi = HaShareFfi.instance;
+  late final HaShareFfi _ffi = HaShareFfi.instance;
 
   EngineSnapshot snapshot = EngineSnapshot.empty();
   List<HistoryRecord> history = [];
@@ -50,7 +53,7 @@ class AppController extends ChangeNotifier {
   bool minimizeToTray = true;
   int configuredTcpPort = 5684;
   int configuredUdpPort = 5684;
-  String appVersion = '0.1.3';
+  String appVersion = '0.2.0';
   bool autoCheckUpdate = true;
   bool showReceiveLocation = true;
   bool checkingUpdate = false;
@@ -103,6 +106,18 @@ class AppController extends ChangeNotifier {
       configuredTcpPort = info.tcpPort;
       configuredUdpPort = info.udpPort;
       appVersion = info.versionName;
+      if (Platform.isAndroid || (Platform.isWindows || Platform.isLinux)) {
+        try {
+          _root = Platform.isAndroid
+              ? await NativeBridge.stagingRoot()
+              : (await Directory('${info.dataDir}/send_staging')
+                        .create(recursive: true))
+                    .path;
+          unawaited(_sweep());
+        } catch (_) {
+          _root = null;
+        }
+      }
       autoCheckUpdate = info.autoCheckUpdate;
       showReceiveLocation = info.showReceiveLocation;
       themeMode = _parseThemeMode(info.themeMode);
@@ -252,10 +267,7 @@ class AppController extends ChangeNotifier {
       final supported = res['supported'] == true;
       final code = (res['code'] as num?)?.toInt() ?? -1;
       if (!supported) {
-        onBannerMessage?.call(
-          '请在系统下拉控制中心点击编辑，找到「hAshare」快捷开关拖入面板',
-          false,
-        );
+        onBannerMessage?.call('请在系统下拉控制中心点击编辑，找到「hAshare」快捷开关拖入面板', false);
         return;
       }
       if (code == 2) {
@@ -265,16 +277,10 @@ class AppController extends ChangeNotifier {
       } else if (code == 0) {
         onBannerMessage?.call('已取消添加快捷开关', false);
       } else {
-        onBannerMessage?.call(
-          '请在系统下拉控制中心手动编辑并添加「hAshare」开关',
-          false,
-        );
+        onBannerMessage?.call('请在系统下拉控制中心手动编辑并添加「hAshare」开关', false);
       }
     } catch (_) {
-      onBannerMessage?.call(
-        '请在系统下拉控制中心手动编辑并添加「hAshare」开关',
-        false,
-      );
+      onBannerMessage?.call('请在系统下拉控制中心手动编辑并添加「hAshare」开关', false);
     }
   }
 
@@ -559,12 +565,15 @@ class AppController extends ChangeNotifier {
       final nextId = match.id.isNotEmpty ? match.id : dev.id;
       final nextHost = match.host.isNotEmpty ? match.host : dev.host;
       final nextPort = match.port > 0 ? match.port : dev.port;
-      final nextKind =
-          match.kind.isNotEmpty && match.kind != 'unknown' ? match.kind : dev.kind;
-      final nextOrigName =
-          match.name.isNotEmpty ? match.name : dev.originalName;
-      final nextName =
-          (!dev.customName && match.name.isNotEmpty) ? match.name : dev.name;
+      final nextKind = match.kind.isNotEmpty && match.kind != 'unknown'
+          ? match.kind
+          : dev.kind;
+      final nextOrigName = match.name.isNotEmpty
+          ? match.name
+          : dev.originalName;
+      final nextName = (!dev.customName && match.name.isNotEmpty)
+          ? match.name
+          : dev.name;
       if (nextId != dev.id ||
           nextHost != dev.host ||
           nextPort != dev.port ||
@@ -613,7 +622,7 @@ class AppController extends ChangeNotifier {
       final label = await NativeBridge.pickSaveDirectory();
       if (label != null && label.isNotEmpty) {
         publicDirLabel = label;
-        if (Platform.isWindows) {
+        if ((Platform.isWindows || Platform.isLinux)) {
           recvDirPath = label;
           _ffi.setDestDir(label);
         }
@@ -629,7 +638,7 @@ class AppController extends ChangeNotifier {
   Future<void> resetSaveDirectory() async {
     final label = await NativeBridge.resetSaveDirectory();
     publicDirLabel = label;
-    if (Platform.isWindows) {
+    if ((Platform.isWindows || Platform.isLinux)) {
       recvDirPath = label;
       _ffi.setDestDir(label);
     }
@@ -664,10 +673,7 @@ class AppController extends ChangeNotifier {
     if (ok) {
       autostart = enabled;
       notifyListeners();
-      onBannerMessage?.call(
-        enabled ? '已开启开机自动启动（静默进托盘）' : '已关闭开机自动启动',
-        false,
-      );
+      onBannerMessage?.call(enabled ? '已开启开机自动启动（静默进托盘）' : '已关闭开机自动启动', false);
     } else {
       onBannerMessage?.call('更新开机自启动设置失败', true);
     }
@@ -787,7 +793,9 @@ class AppController extends ChangeNotifier {
   }
 
   void scheduleAutomaticUpdateCheck() {
-    if (!initialized || !autoCheckUpdate || _automaticUpdateTimer != null) return;
+    if (!initialized || !autoCheckUpdate || _automaticUpdateTimer != null) {
+      return;
+    }
     _automaticUpdateTimer = Timer(const Duration(seconds: 2), () {
       if (autoCheckUpdate) checkForUpdates(silent: true);
     });
@@ -844,7 +852,7 @@ class AppController extends ChangeNotifier {
       url: update.apkUrl,
       fileName: update.apkName.isNotEmpty
           ? update.apkName
-          : 'hAshare-${update.latestVersion}-arm64.apk',
+          : 'hAshare-${update.latestVersion}.apk',
     );
     if (res['ok'] == true) {
       onBannerMessage?.call('已转入后台下载（可在系统通知栏查看进度）', false);
@@ -889,8 +897,121 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  String? _root;
+  SendAttempt? _sending;
+  final failedSends = <SendAttempt>[];
+  final _recipients = <SendAttempt, String>{};
+
+  Future<void> _sweep() async {
+    if (_root == null) return;
+    try {
+      await for (final dir in Directory(_root!).list(followLinks: false)) {
+        if (dir is Directory &&
+            _owned(dir) &&
+            DateTime.now().difference((await dir.stat()).modified).inHours >=
+                24) {
+          await _release(['${dir.path}/expired']);
+        }
+      }
+    } on FileSystemException catch (_) {}
+  }
+
+  bool _owned(Directory dir) =>
+      _root != null &&
+      dir.parent.path == _root &&
+      RegExp(r'^(share_|pick_|clip_)')
+          .hasMatch(dir.uri.pathSegments.where((e) => e.isNotEmpty).last);
+
+  Future<void> _release(List<String> paths) async {
+    if (_root == null) return;
+    for (final path in paths.map((p) => File(p).parent.path).toSet()) {
+      final dir = Directory(path);
+      if (!_owned(dir)) continue;
+      final held = [
+        ...pendingSharedFiles,
+        ...?_sending?.paths,
+        for (final job in failedSends) ...job.paths,
+      ];
+      if (held.any((p) => File(p).parent.path == path)) continue;
+      try {
+        await dir.delete(recursive: true);
+      } on FileSystemException catch (_) {}
+    }
+  }
+
+  Future<void> stageClipboard(String? text) async {
+    try {
+      String? path;
+      if (text == null && (Platform.isWindows || Platform.isLinux)) {
+        onBannerMessage?.call('请复制文本或链接后重试', true);
+        return;
+      }
+      if (text == null) {
+        path = await NativeBridge.clipboardImage();
+      } else if (_root != null &&
+          text.trim().isNotEmpty &&
+          utf8.encode(text).length <= 4194304) {
+        final dir = await Directory(_root!).createTemp('clip_');
+        path = (await File('${dir.path}/Huawei Share.txt').writeAsString(text))
+            .path;
+      }
+      if (path == null) {
+        onBannerMessage?.call('请选择可读取的图片或 4 MB 以内的文本', true);
+        return;
+      }
+      pendingSharedFiles = [...pendingSharedFiles, path];
+      notifyListeners();
+    } catch (_) {
+      onBannerMessage?.call('无法暂存剪贴板内容', true);
+    }
+  }
+
+  void discardFailure(SendAttempt job) {
+    failedSends.remove(job);
+    _recipients.remove(job);
+    unawaited(_release(job.paths));
+    notifyListeners();
+  }
+
+  Future<void> retry(SendAttempt job) async {
+    if (!failedSends.contains(job)) return;
+    final expected = _recipients[job];
+    if (expected != null &&
+        snapshot.peers.any(
+          (p) =>
+              p.online &&
+              p.host == job.host &&
+              p.id.isNotEmpty &&
+              p.id != expected,
+        )) {
+      onBannerMessage?.call('该地址已由其他设备使用，请重新选择接收设备', true);
+      return;
+    }
+    if (job.paths.any(
+      (p) =>
+          !FileSystemEntity.isFileSync(p) &&
+          !FileSystemEntity.isDirectorySync(p),
+    )) {
+      onBannerMessage?.call('原文件已失效，请重新选择', true);
+      return;
+    }
+    final error = await sendToPeer(
+      host: job.host,
+      port: job.port,
+      explicitPaths: job.paths,
+    );
+    if (error == null) {
+      failedSends.remove(job);
+      notifyListeners();
+    } else {
+      onBannerMessage?.call(error, true);
+    }
+  }
+
   void clearPendingShared() {
+    final old = pendingSharedFiles;
     pendingSharedFiles = [];
+    unawaited(_release(old));
     sharedImportError = null;
     notifyListeners();
   }
@@ -900,6 +1021,7 @@ class AppController extends ChangeNotifier {
     required int port,
     List<String>? explicitPaths,
   }) async {
+    if (_sending != null) return '请等待当前发送结束';
     List<String> paths = explicitPaths ?? [];
     if (paths.isEmpty && importingSharedFiles) {
       return '正在暂存分享文件，请稍候再发送';
@@ -921,12 +1043,55 @@ class AppController extends ChangeNotifier {
       }
     }
 
+    if (_sending != null) {
+      if (!usesPendingFiles && explicitPaths == null) {
+        pendingSharedFiles = [...pendingSharedFiles, ...paths];
+        notifyListeners();
+      }
+      return '请等待当前发送结束';
+    }
     final rc = _ffi.sendFiles(host: host, port: resolvedPort, paths: paths);
     if (rc != 0) {
+      if (!usesPendingFiles && explicitPaths == null) {
+        pendingSharedFiles = [...pendingSharedFiles, ...paths];
+        notifyListeners();
+      }
       return '启动发送失败（错误码 $rc）';
+    }
+    _sending = (host: host, port: resolvedPort, paths: paths);
+    for (final p in snapshot.peers) {
+      if (p.online && p.host == host && p.id.isNotEmpty) {
+        _recipients[_sending!] = p.id;
+        break;
+      }
     }
     if (usesPendingFiles) clearPendingShared();
     return null;
+  }
+
+  final _exporting = <String>{};
+  Future<void> reExport(RecentSavedFile f) async {
+    if (!_exporting.add(f.localPath)) return;
+    try {
+      final result = (await NativeBridge.exportToPublicDownloads([f.localPath]))
+          .firstOrNull;
+      final index = recentSaved.indexOf(f);
+      if (result == null) throw StateError('export');
+      if (index >= 0) {
+        recentSaved[index] = RecentSavedFile(
+          localPath: f.localPath,
+          displayName: f.displayName,
+          exportedLabel: result.label,
+          receivedAt: f.receivedAt,
+        );
+      }
+      onBannerMessage?.call('已保存到 ${result.label}', false);
+      notifyListeners();
+    } catch (_) {
+      onBannerMessage?.call('导出失败，请检查保存目录权限和剩余空间', true);
+    } finally {
+      _exporting.remove(f.localPath);
+    }
   }
 
   void refreshHistory() {
@@ -934,6 +1099,13 @@ class AppController extends ChangeNotifier {
       history = _ffi.getHistory();
       notifyListeners();
     } catch (_) {}
+  }
+
+  void deleteHistory(Set<String> ids) {
+    if (!_ffi.deleteHistory(ids)) {
+      onBannerMessage?.call('记录已变动或无法删除，请刷新重试', true);
+    }
+    refreshHistory();
   }
 
   void clearHistory() {
@@ -960,11 +1132,13 @@ class AppController extends ChangeNotifier {
         if (pending == null) {
           unawaited(NativeBridge.updatePendingConfirmation());
         } else {
-          unawaited(NativeBridge.updatePendingConfirmation(
-            title: '收到来自 ${pending.peerName} 的分享',
-            body: '${pending.fileCount} 个文件 · 点按确认是否接收',
-            remainingSecs: pending.remainingSecs,
-          ));
+          unawaited(
+            NativeBridge.updatePendingConfirmation(
+              title: '收到来自 ${pending.peerName} 的分享',
+              body: '${pending.fileCount} 个文件 · 点按确认是否接收',
+              remainingSecs: pending.remainingSecs,
+            ),
+          );
         }
       }
       _syncSavedDevicesWithPeers(next.peers);
@@ -1025,12 +1199,25 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> _handleEvent(CoreEvent ev) async {
+    final job = _sending;
+    if (job != null && (ev.kind == 'send_ok' || ev.kind == 'send_err')) {
+      _sending = null;
+      if (ev.kind == 'send_err') {
+        failedSends.insert(0, job);
+      } else {
+        _recipients.remove(job);
+        unawaited(_release(job.paths));
+      }
+      notifyListeners();
+    }
     String? receiveFolderUri;
     if (ev.kind == 'clip' && ev.clipText != null) {
       await NativeBridge.copyToClipboard(ev.clipText!);
     }
     if (ev.kind == 'recv_ok' && ev.savedPaths.isNotEmpty) {
-      final exported = await NativeBridge.exportToPublicDownloads(ev.savedPaths);
+      final exported = await NativeBridge.exportToPublicDownloads(
+        ev.savedPaths,
+      );
       for (var i = 0; i < ev.savedPaths.length; i++) {
         final p = ev.savedPaths[i];
         final name = p.split(RegExp(r'[/\\]')).last;
@@ -1053,7 +1240,9 @@ class AppController extends ChangeNotifier {
       }
       refreshHistory();
       notifyListeners();
-    } else if (ev.kind == 'send_ok' || ev.kind == 'send_err' || ev.kind == 'recv_err') {
+    } else if (ev.kind == 'send_ok' ||
+        ev.kind == 'send_err' ||
+        ev.kind == 'recv_err') {
       refreshHistory();
     }
     if (ev.kind == 'recv_ok' ||
@@ -1066,7 +1255,7 @@ class AppController extends ChangeNotifier {
       if (ev.kind == 'recv_ok') {
         if (ev.savedPaths.length == 1) {
           targetPath = ev.savedPaths.first;
-        } else if (Platform.isWindows && recvDirPath.isNotEmpty) {
+        } else if ((Platform.isWindows || Platform.isLinux) && recvDirPath.isNotEmpty) {
           targetPath = recvDirPath;
         }
       }

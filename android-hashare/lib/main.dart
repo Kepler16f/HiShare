@@ -62,10 +62,12 @@ class HaShareApp extends StatefulWidget {
     );
     final cs = base.copyWith(
       primary: isDark ? const Color(0xFF8FA2FF) : AppPalette.accent,
-      secondaryContainer:
-          isDark ? const Color(0xFF24355E) : const Color(0xFFE6EEFF),
-      onSecondaryContainer:
-          isDark ? const Color(0xFFC7D5FF) : const Color(0xFF2745C8),
+      secondaryContainer: isDark
+          ? const Color(0xFF24355E)
+          : const Color(0xFFE6EEFF),
+      onSecondaryContainer: isDark
+          ? const Color(0xFFC7D5FF)
+          : const Color(0xFF2745C8),
       surface: isDark ? const Color(0xFF14161B) : Colors.white,
       onSurface: isDark ? const Color(0xFFE8EAED) : const Color(0xFF15171C),
       onSurfaceVariant: isDark ? AppPalette.mutedDark : AppPalette.mutedLight,
@@ -81,12 +83,12 @@ class HaShareApp extends StatefulWidget {
         ? const <String>['Microsoft YaHei UI', 'Segoe UI', 'sans-serif']
         : null;
     TextStyle? tune(TextStyle? s, double size, FontWeight w) => s?.copyWith(
-          fontSize: size,
-          fontWeight: w,
-          letterSpacing: -0.1,
-          fontFamily: fontFamily ?? s.fontFamily,
-          fontFamilyFallback: fontFallback,
-        );
+      fontSize: size,
+      fontWeight: w,
+      letterSpacing: -0.1,
+      fontFamily: fontFamily ?? s.fontFamily,
+      fontFamilyFallback: fontFallback,
+    );
     final rawBaseText = ThemeData(brightness: brightness).textTheme;
     final baseText = fontFamily != null
         ? rawBaseText.apply(
@@ -94,7 +96,9 @@ class HaShareApp extends StatefulWidget {
             fontFamilyFallback: fontFallback,
           )
         : rawBaseText;
-    final interactionTint = isDark ? const Color(0xFF9BB0FF) : AppPalette.accent;
+    final interactionTint = isDark
+        ? const Color(0xFF9BB0FF)
+        : AppPalette.accent;
     return ThemeData(
       useMaterial3: true,
       colorScheme: cs,
@@ -129,40 +133,48 @@ class HaShareApp extends StatefulWidget {
         shape: shape20,
       ),
       filledButtonTheme: FilledButtonThemeData(
-        style: FilledButton.styleFrom(
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(14),
-          ),
-        ).copyWith(
-          overlayColor: WidgetStateProperty<Color?>.fromMap({
-            WidgetState.pressed:
-                interactionTint.withValues(alpha: isDark ? 0.24 : 0.16),
-            WidgetState.hovered:
-                interactionTint.withValues(alpha: isDark ? 0.14 : 0.09),
-          }),
-        ),
+        style:
+            FilledButton.styleFrom(
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+              ),
+            ).copyWith(
+              overlayColor: WidgetStateProperty<Color?>.fromMap({
+                WidgetState.pressed: interactionTint.withValues(
+                  alpha: isDark ? 0.24 : 0.16,
+                ),
+                WidgetState.hovered: interactionTint.withValues(
+                  alpha: isDark ? 0.14 : 0.09,
+                ),
+              }),
+            ),
       ),
       textButtonTheme: TextButtonThemeData(
-        style: TextButton.styleFrom(
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
-        ).copyWith(
-          overlayColor: WidgetStateProperty<Color?>.fromMap({
-            WidgetState.pressed:
-                interactionTint.withValues(alpha: isDark ? 0.18 : 0.12),
-            WidgetState.hovered:
-                interactionTint.withValues(alpha: isDark ? 0.10 : 0.07),
-          }),
-        ),
+        style:
+            TextButton.styleFrom(
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+            ).copyWith(
+              overlayColor: WidgetStateProperty<Color?>.fromMap({
+                WidgetState.pressed: interactionTint.withValues(
+                  alpha: isDark ? 0.18 : 0.12,
+                ),
+                WidgetState.hovered: interactionTint.withValues(
+                  alpha: isDark ? 0.10 : 0.07,
+                ),
+              }),
+            ),
       ),
       iconButtonTheme: IconButtonThemeData(
         style: ButtonStyle(
           overlayColor: WidgetStateProperty<Color?>.fromMap({
-            WidgetState.pressed:
-                interactionTint.withValues(alpha: isDark ? 0.20 : 0.13),
-            WidgetState.hovered:
-                interactionTint.withValues(alpha: isDark ? 0.11 : 0.07),
+            WidgetState.pressed: interactionTint.withValues(
+              alpha: isDark ? 0.20 : 0.13,
+            ),
+            WidgetState.hovered: interactionTint.withValues(
+              alpha: isDark ? 0.11 : 0.07,
+            ),
           }),
         ),
       ),
@@ -311,6 +323,32 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
       return;
     }
+    if (ev.kind == 'send_ok' || ev.kind == 'recv_ok') {
+      HapticFeedback.lightImpact();
+    }
+    final clip = ev.clipText;
+    if (ev.kind == 'clip' && clip != null) {
+      final uri = Uri.tryParse(clip.trim());
+      final link =
+          uri != null &&
+          ['https', 'http'].contains(uri.scheme) &&
+          uri.host.isNotEmpty;
+      _showBanner(
+        link ? '已复制来自 ${uri.host} 的链接' : '已收到剪贴板文本',
+        false,
+        action: SnackBarAction(
+          label: link ? '打开链接' : '复制',
+          onPressed: () {
+            if (link) {
+              _controller.openUrl(clip.trim());
+            } else {
+              Clipboard.setData(ClipboardData(text: clip));
+            }
+          },
+        ),
+      );
+      return;
+    }
     final isErr = ev.kind.endsWith('_err');
     _showBanner(
       '${ev.title}：${ev.body}',
@@ -319,9 +357,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           ? null
           : SnackBarAction(
               label: '打开保存位置',
-              onPressed: () => _controller.openAndroidReceiveLocation(
-                receiveFolderUri,
-              ),
+              onPressed: () =>
+                  _controller.openAndroidReceiveLocation(receiveFolderUri),
             ),
     );
   }
@@ -339,7 +376,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   void _onStateChanged() {
     if (!mounted) return;
-    final canShowUi = !Platform.isAndroid ||
+    final canShowUi =
+        !Platform.isAndroid ||
         WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
     if (canShowUi) _controller.scheduleAutomaticUpdateCheck();
     final pending = _controller.snapshot.pendingConfirm;
@@ -357,7 +395,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           return;
         }
         if (Platform.isAndroid &&
-            WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+            WidgetsBinding.instance.lifecycleState !=
+                AppLifecycleState.resumed) {
           _confirmSheetOpen = false;
           _shownConfirmId = null;
           return;
@@ -599,6 +638,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             index: _tabIndex,
             children: [
               TransferPage(
+                active: _tabIndex == 0,
                 controller: _controller,
                 useTwoColumn: useTwoColumn,
                 hasBottomBar: !useSideRail,

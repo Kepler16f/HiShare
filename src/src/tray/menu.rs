@@ -404,7 +404,7 @@ pub(super) unsafe fn toggle_autostart(hwnd: HWND) {
 pub(super) unsafe fn show_about(hwnd: HWND) {
     let ctx = context_text();
     let text = format!(
-        "HiShare  v{}\n\n设备名：{}\n保存到：{}\n本机地址：{}\n\n制作者：LCH\n项目主页：https://github.com/SoulLinkIly/HiShare\n\n第三方互操作性实现，与华为公司无隶属关系。\n个人使用免费；商业使用需另行取得授权。\n许可条款见随附的 LICENSE（PolyForm Noncommercial 1.0.0）。",
+        "hAshare  v{}\n\n设备名：{}\n保存到：{}\n本机地址：{}\n\n原作者：LCH · 移植：Kepler16f\n项目主页：https://github.com/Kepler16f/HiShare\n\n第三方互操作性实现，与华为公司无隶属关系。\n个人使用免费；商业使用需另行取得授权。\n许可条款见随附的 LICENSE（PolyForm Noncommercial 1.0.0）。",
         env!("CARGO_PKG_VERSION"),
         ctx.name,
         ctx.dest,
@@ -413,7 +413,7 @@ pub(super) unsafe fn show_about(hwnd: HWND) {
     MessageBoxW(
         hwnd,
         wide(&text).as_ptr(),
-        wide("关于 HiShare").as_ptr(),
+        wide("关于 hAshare").as_ptr(),
         MB_OK | MB_ICONINFORMATION,
     );
 }

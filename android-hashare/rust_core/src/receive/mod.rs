@@ -43,6 +43,7 @@ const PEER_META_ACK_JSON: &[u8] = b"META_DEVICE_INFO_ACK\0";
 const CHANNEL_BYTES: u32 = 0xFFFF_0004;
 
 pub struct Session {
+    pub peer_fingerprint: String,
     pub file_count: u32,
     pub folders: u32,
     pub total_bytes: u64,

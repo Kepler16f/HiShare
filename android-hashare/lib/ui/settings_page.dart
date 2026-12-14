@@ -341,7 +341,7 @@ class SettingsPage extends StatelessWidget {
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (Platform.isWindows || Platform.isAndroid)
+              if (Platform.isWindows || Platform.isLinux || Platform.isAndroid)
                 IconButton(
                   tooltip: '打开保存位置',
                   onPressed: controller.openReceiveFolder,

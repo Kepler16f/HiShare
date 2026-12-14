@@ -301,6 +301,11 @@ void Win32Window::OnDestroy() {
 }
 
 void Win32Window::UpdateTheme(HWND const window) {
+  // Older Windows versions ignore unsupported DWM attributes.
+  const DWORD rounded = 2;  // DWMWCP_ROUND
+  const DWORD mica = 2;     // DWMSBT_MAINWINDOW
+  DwmSetWindowAttribute(window, 33, &rounded, sizeof(rounded));
+  DwmSetWindowAttribute(window, 38, &mica, sizeof(mica));
   DWORD light_mode;
   DWORD light_mode_size = sizeof(light_mode);
   LSTATUS result = RegGetValue(HKEY_CURRENT_USER, kGetPreferredBrightnessRegKey,

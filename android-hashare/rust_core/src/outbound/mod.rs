@@ -6,13 +6,13 @@ use std::time::{Duration, Instant};
 
 use rand::RngCore;
 
-use crate::{Error, ErrorKind, Result};
+use crate::{Error, Result};
 
 pub const DEVICE_TYPE_ID: u32 = 12;
 
 const MAX_RETRY: u32 = 2;
 const RETRY_BACKOFF: Duration = Duration::from_secs(2);
-const FAST_FAIL: Duration = Duration::from_secs(3);
+
 
 pub(crate) fn debug_io() -> bool {
     crate::env::present("HISHARE_DEBUG")
@@ -250,6 +250,7 @@ pub fn transmit(
     paths: &[PathBuf],
     display_name: &str,
     log: &dyn Fn(&str),
+    pin: Option<&str>,
 ) -> Result<Report> {
     let started = Instant::now();
 
@@ -270,16 +271,21 @@ pub fn transmit(
     let outcome = {
         let mut attempt = 0u32;
         loop {
-            let started_at = Instant::now();
-            let result =
-                send_once(peer_ip, peer_port, paths, display_name, log, &progress, cancel.flag());
-            let fast_fail = started_at.elapsed() < FAST_FAIL;
+            if cancel.flag().load(Ordering::Relaxed) {
+                break Err(Error::Cancelled("已取消发送".into()));
+            }
+            let mut offered = false;
+            let port = if attempt == 0 { peer_port } else {
+                crate::peers::port_for_host(peer_ip).filter(|p| *p != 0).unwrap_or(peer_port)
+            };
+            let result = send_once(peer_ip, port, paths, display_name, log,
+                &progress, cancel.flag(), pin, &mut offered);
             match result {
                 Err(e)
                     if e.retryable()
                         && attempt < MAX_RETRY
                         && progress.load(Ordering::Relaxed) == 0
-                        && (e.kind() != ErrorKind::Network || fast_fail) =>
+                        && !offered =>
                 {
                     attempt += 1;
                     let wait = RETRY_BACKOFF * attempt;
@@ -287,7 +293,11 @@ pub fn transmit(
                         "{e}；{} 秒后自动重试 {attempt}/{MAX_RETRY}",
                         wait.as_secs()
                     ));
-                    std::thread::sleep(wait);
+                    crate::progress::preparing(&format!("正在重连 {attempt}/{MAX_RETRY}"));
+                    for _ in 0..wait.as_millis().div_ceil(100) {
+                        if cancel.flag().load(Ordering::Relaxed) { break; }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                     progress.store(0, Ordering::Relaxed);
                 }
                 other => break other,

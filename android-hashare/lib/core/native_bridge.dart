@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ffi' show Abi;
 
 import 'package:flutter/services.dart';
 
@@ -48,7 +49,11 @@ class SharedFileImport {
   final int failedCount;
   final bool importing;
 
-  const SharedFileImport(this.paths, {this.failedCount = 0, this.importing = false});
+  const SharedFileImport(
+    this.paths, {
+    this.failedCount = 0,
+    this.importing = false,
+  });
 
   factory SharedFileImport.fromPlatformValue(Object? value) {
     final rawPaths = value is Map ? value['paths'] : value;
@@ -73,7 +78,10 @@ class ReceiveExport {
   static ReceiveExport? fromPlatformValue(Object? value) {
     if (value is! Map || value['label'] is! String) return null;
     final folder = value['folderUri'];
-    return ReceiveExport(value['label'] as String, folder is String ? folder : null);
+    return ReceiveExport(
+      value['label'] as String,
+      folder is String ? folder : null,
+    );
   }
 }
 
@@ -123,7 +131,7 @@ class UpdateCheckResult {
 
 class NativeBridge {
   static const _channel = MethodChannel('com.hashare.app/native');
-  static const String _desktopFallbackVersion = '0.1.3';
+  static const String _desktopFallbackVersion = '0.2.0';
 
   static Map<String, dynamic>? _winPrefsCache;
 
@@ -161,8 +169,15 @@ class NativeBridge {
   // Windows 桌面端本地持久化辅助（%LOCALAPPDATA%\hAshare\prefs.json）
   // ---------------------------------------------------------------------------
 
+  static bool get _desktop=>Platform.isWindows||Platform.isLinux;
+
   static String _winDataDir() {
-    final base = Platform.environment['LOCALAPPDATA'] ??
+    if(Platform.isLinux){
+      final base=Platform.environment['XDG_DATA_HOME']??'${Platform.environment["HOME"]}/.local/share';
+      return (Directory('$base/hashare')..createSync(recursive:true)).path;
+    }
+    final base =
+        Platform.environment['LOCALAPPDATA'] ??
         Platform.environment['USERPROFILE'] ??
         Directory.current.path;
     final dir = Directory('$base\\hAshare');
@@ -173,7 +188,12 @@ class NativeBridge {
   }
 
   static String _winDefaultRecvDir() {
-    final profile = Platform.environment['USERPROFILE'] ?? Directory.current.path;
+    if(Platform.isLinux){
+      final path='${Platform.environment["HOME"]}/Downloads/hAshare';
+      return (Directory(path)..createSync(recursive:true)).path;
+    }
+    final profile =
+        Platform.environment['USERPROFILE'] ?? Directory.current.path;
     final dir = Directory('$profile\\Downloads\\hAshare');
     if (!dir.existsSync()) {
       dir.createSync(recursive: true);
@@ -181,7 +201,7 @@ class NativeBridge {
     return dir.path;
   }
 
-  static File _winPrefsFile() => File('${_winDataDir()}\\prefs.json');
+  static File _winPrefsFile() => File('${_winDataDir()}/prefs.json');
 
   static Map<String, dynamic> _loadWinPrefs() {
     if (_winPrefsCache != null) return _winPrefsCache!;
@@ -196,6 +216,7 @@ class NativeBridge {
       } catch (_) {}
     }
 
+    if(Platform.isLinux) return _winPrefsCache = <String,dynamic>{};
     // 首次运行 hAshare 桌面端时，尝试温和迁移旧版 HiShare 的跨网段开关与已保存目标设备
     final migrated = <String, dynamic>{};
     try {
@@ -248,7 +269,7 @@ class NativeBridge {
   }
 
   static void _saveWinPrefs() {
-    if (!Platform.isWindows) return;
+    if (!_desktop) return;
     try {
       final file = _winPrefsFile();
       final jsonText = const JsonEncoder.withIndent('  ')
@@ -272,7 +293,7 @@ class NativeBridge {
   // ---------------------------------------------------------------------------
 
   static Future<DeviceInfo> getDeviceInfo() async {
-    if (Platform.isWindows) {
+    if (_desktop) {
       final prefs = _loadWinPrefs();
       final dataDir = _winDataDir();
       final customSave = (prefs['customSaveDir'] ?? '').toString().trim();
@@ -283,7 +304,7 @@ class NativeBridge {
         if (!d.existsSync()) d.createSync(recursive: true);
       } catch (_) {}
       final savedName = (prefs['customDeviceName'] ?? '').toString().trim();
-      final hostName = (Platform.environment['COMPUTERNAME'] ?? '').trim();
+      final hostName = Platform.isLinux ? Platform.localHostname : (Platform.environment['COMPUTERNAME'] ?? '').trim();
       final deviceName = savedName.isNotEmpty
           ? savedName
           : (hostName.isNotEmpty ? hostName : 'hAshare Windows');
@@ -291,8 +312,9 @@ class NativeBridge {
       final minimizeToTray = prefs['minimizeToTray'] != false;
       try {
         await _channel.invokeMethod('setRecvDirPath', {'path': recvDir});
-        await _channel
-            .invokeMethod('setMinimizeToTray', {'enabled': minimizeToTray});
+        await _channel.invokeMethod('setMinimizeToTray', {
+          'enabled': minimizeToTray,
+        });
       } catch (_) {}
       return DeviceInfo(
         deviceName: deviceName,
@@ -314,7 +336,9 @@ class NativeBridge {
       );
     }
 
-    final map = await _channel.invokeMapMethod<String, dynamic>('getDeviceInfo');
+    final map = await _channel.invokeMapMethod<String, dynamic>(
+      'getDeviceInfo',
+    );
     return DeviceInfo(
       deviceName: (map?['deviceName'] ?? 'hAshare Android').toString(),
       dataDir: (map?['dataDir'] ?? '').toString(),
@@ -335,7 +359,7 @@ class NativeBridge {
   }
 
   static Future<void> setThemeMode(String mode) async {
-    if (Platform.isWindows) {
+    if (_desktop) {
       _putWinPref('themeMode', mode);
       return;
     }
@@ -343,14 +367,14 @@ class NativeBridge {
   }
 
   static Future<void> setWindowDarkMode(bool dark) async {
-    if (!Platform.isWindows) return;
+    if (!_desktop) return;
     try {
       await _channel.invokeMethod('setWindowDarkMode', {'dark': dark});
     } catch (_) {}
   }
 
   static Future<void> setLiquidGlassMode(String mode) async {
-    if (Platform.isWindows) {
+    if (_desktop) {
       _putWinPref('liquidGlassMode', mode);
       return;
     }
@@ -358,7 +382,7 @@ class NativeBridge {
   }
 
   static Future<void> saveSavedDevices(String json) async {
-    if (Platform.isWindows) {
+    if (_desktop) {
       _putWinPref('savedDevicesJson', json);
       return;
     }
@@ -366,11 +390,12 @@ class NativeBridge {
   }
 
   static Future<String?> pickSaveDirectory() async {
-    final map =
-        await _channel.invokeMapMethod<String, dynamic>('pickSaveDirectory');
+    final map = await _channel.invokeMapMethod<String, dynamic>(
+      'pickSaveDirectory',
+    );
     if (map == null) return null;
     final path = (map['path'] ?? map['label'])?.toString();
-    if (Platform.isWindows && path != null && path.isNotEmpty) {
+    if (_desktop && path != null && path.isNotEmpty) {
       _putWinPref('customSaveDir', path);
       return path;
     }
@@ -378,7 +403,7 @@ class NativeBridge {
   }
 
   static Future<String> resetSaveDirectory() async {
-    if (Platform.isWindows) {
+    if (_desktop) {
       _putWinPref('customSaveDir', null);
       final def = _winDefaultRecvDir();
       try {
@@ -391,7 +416,7 @@ class NativeBridge {
   }
 
   static Future<void> setCampusMode(bool enabled) async {
-    if (Platform.isWindows) {
+    if (_desktop) {
       _putWinPref('campusMode', enabled);
       return;
     }
@@ -403,27 +428,23 @@ class NativeBridge {
     required String passphrase,
     required String goIp,
   }) async {
-    if (Platform.isWindows) {
+    if (_desktop) {
       return {'ok': false, 'error': 'unsupported_on_desktop'};
     }
     final map = await _channel.invokeMapMethod<String, dynamic>(
       'connectWifiP2p',
-      {
-        'ssid': ssid,
-        'passphrase': passphrase,
-        'goIp': goIp,
-      },
+      {'ssid': ssid, 'passphrase': passphrase, 'goIp': goIp},
     );
     return map ?? {'ok': false, 'error': 'null_response'};
   }
 
   static Future<void> disconnectWifiP2p() async {
-    if (Platform.isWindows) return;
+    if (_desktop) return;
     await _channel.invokeMethod('disconnectWifiP2p');
   }
 
   static Future<void> savePorts(int tcpPort, int udpPort) async {
-    if (Platform.isWindows) {
+    if (_desktop) {
       _putWinPref('tcpPort', tcpPort);
       _putWinPref('udpPort', udpPort);
       return;
@@ -435,7 +456,7 @@ class NativeBridge {
   }
 
   static Future<void> saveDeviceName(String name) async {
-    if (Platform.isWindows) {
+    if (_desktop) {
       _putWinPref('customDeviceName', name);
       return;
     }
@@ -443,7 +464,7 @@ class NativeBridge {
   }
 
   static Future<void> setAutoCheckUpdate(bool enabled) async {
-    if (Platform.isWindows) {
+    if (_desktop) {
       _putWinPref('autoCheckUpdate', enabled);
       return;
     }
@@ -463,8 +484,9 @@ class NativeBridge {
   static Future<bool> setAutostart(bool enabled) async {
     if (!Platform.isWindows) return false;
     try {
-      final ok =
-          await _channel.invokeMethod<bool>('setAutostart', {'enabled': enabled});
+      final ok = await _channel.invokeMethod<bool>('setAutostart', {
+        'enabled': enabled,
+      });
       return ok == true;
     } catch (_) {
       return false;
@@ -472,11 +494,10 @@ class NativeBridge {
   }
 
   static Future<void> setMinimizeToTray(bool enabled) async {
-    if (!Platform.isWindows) return;
+    if (!_desktop) return;
     _putWinPref('minimizeToTray', enabled);
     try {
-      await _channel
-          .invokeMethod('setMinimizeToTray', {'enabled': enabled});
+      await _channel.invokeMethod('setMinimizeToTray', {'enabled': enabled});
     } catch (_) {}
   }
 
@@ -488,7 +509,7 @@ class NativeBridge {
     String? receiveFolderUri,
     bool receiveCompleted = false,
   }) async {
-    if (Platform.isWindows) {
+    if (_desktop) {
       try {
         await _channel.invokeMethod('showTrayNotification', {
           'title': title,
@@ -512,14 +533,14 @@ class NativeBridge {
   }
 
   static Future<void> bringToFront() async {
-    if (!Platform.isWindows) return;
+    if (!_desktop) return;
     try {
       await _channel.invokeMethod('bringToFront');
     } catch (_) {}
   }
 
   static Future<void> exitApp() async {
-    if (!Platform.isWindows) return;
+    if (!_desktop) return;
     try {
       await _channel.invokeMethod('exitApp');
     } catch (_) {}
@@ -563,7 +584,10 @@ class NativeBridge {
       'podman',
       'loopback',
     ];
-    if (low == 'tun' || low.startsWith('tun ') || low.startsWith('tun-') || low.startsWith('tun_')) {
+    if (low == 'tun' ||
+        low.startsWith('tun ') ||
+        low.startsWith('tun-') ||
+        low.startsWith('tun_')) {
       return true;
     }
     for (final kw in blocked) {
@@ -573,7 +597,7 @@ class NativeBridge {
   }
 
   static Future<List<Map<String, String>>> getLanInterfaces() async {
-    if (Platform.isWindows) {
+    if (_desktop) {
       final out = <Map<String, String>>[];
       try {
         final ifaces = await NetworkInterface.list(
@@ -592,11 +616,7 @@ class NativeBridge {
             // 过滤 Clash / Mihomo 虚拟 TUN 地址 198.18.0.0/15 及 169.254.x.x
             if (a == 198 && (b & 0xFE) == 18) continue;
             if (a == 169 && b == 254) continue;
-            out.add({
-              'ip': ip,
-              'mask': '255.255.255.0',
-              'name': nic.name,
-            });
+            out.add({'ip': ip, 'mask': '255.255.255.0', 'name': nic.name});
           }
         }
       } catch (_) {}
@@ -614,8 +634,11 @@ class NativeBridge {
     }).toList();
   }
 
-  static Future<void> startForegroundService(String deviceName, int port) async {
-    if (Platform.isWindows) {
+  static Future<void> startForegroundService(
+    String deviceName,
+    int port,
+  ) async {
+    if (_desktop) {
       try {
         await _channel.invokeMethod('setTrayTooltip', {
           'text': 'hAshare · 运行中 ($deviceName · 端口 $port)',
@@ -626,7 +649,7 @@ class NativeBridge {
   }
 
   static Future<void> stopForegroundService() async {
-    if (Platform.isWindows) {
+    if (_desktop) {
       try {
         await _channel.invokeMethod('setTrayTooltip', {
           'text': 'hAshare · 已暂停监听',
@@ -670,7 +693,7 @@ class NativeBridge {
   });
 
   static Future<Map<String, dynamic>> requestAddQuickTile() async {
-    if (Platform.isWindows) {
+    if (_desktop) {
       return {'supported': false, 'code': -1};
     }
     final map = await _channel.invokeMapMethod<String, dynamic>(
@@ -685,7 +708,7 @@ class NativeBridge {
   }
 
   static Future<List<String>> pickFolders() async {
-    if (!Platform.isWindows) return [];
+    if (!_desktop) return [];
     final raw = await _channel.invokeListMethod<dynamic>('pickFolders');
     return raw?.map((e) => e.toString()).toList() ?? [];
   }
@@ -698,7 +721,7 @@ class NativeBridge {
   static Future<List<ReceiveExport?>> exportToPublicDownloads(
     List<String> paths,
   ) async {
-    if (Platform.isWindows) {
+    if (_desktop) {
       return paths.map(ReceiveExport.new).toList();
     }
     final exported = await _channel.invokeListMethod<Object?>(
@@ -708,8 +731,8 @@ class NativeBridge {
     return exported?.map(ReceiveExport.fromPlatformValue).toList() ?? [];
   }
 
-  static Future<void> setShowReceiveLocation(bool enabled) =>
-      _channel.invokeMethod<void>('setShowReceiveLocation', {'enabled': enabled});
+  static Future<void> setShowReceiveLocation(bool enabled) => _channel
+      .invokeMethod<void>('setShowReceiveLocation', {'enabled': enabled});
 
   static Future<bool> openAndroidReceiveLocation([String? folderUri]) async =>
       await _channel.invokeMethod<bool>('openReceiveLocation', {
@@ -718,7 +741,7 @@ class NativeBridge {
       false;
 
   static Future<void> copyToClipboard(String text) async {
-    if (Platform.isWindows) {
+    if (_desktop) {
       await Clipboard.setData(ClipboardData(text: text));
       return;
     }
@@ -731,7 +754,7 @@ class NativeBridge {
   }
 
   static Future<bool> openFolder(String path) async {
-    if (!Platform.isWindows) return openFile(path);
+    if (!_desktop) return openFile(path);
     final ok = await _channel.invokeMethod<bool>('openFolder', {'path': path});
     return ok == true;
   }
@@ -757,8 +780,9 @@ class NativeBridge {
     required String repo,
     required String currentVersion,
   }) async {
-    if (Platform.isWindows) {
-      final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    if (_desktop) {
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 10);
       try {
         final req = await client.getUrl(
           Uri.parse('https://api.github.com/repos/$repo/releases/latest'),
@@ -800,7 +824,8 @@ class NativeBridge {
         final latestVer = tagName.replaceFirst(RegExp(r'^[vV]'), '');
         final notes = (json['body'] ?? '').toString().trim();
         final htmlUrl =
-            (json['html_url'] ?? 'https://github.com/$repo/releases').toString();
+            (json['html_url'] ?? 'https://github.com/$repo/releases')
+                .toString();
         final publishedAt = (json['published_at'] ?? '').toString().trim();
 
         var pkgUrl = '';
@@ -812,11 +837,13 @@ class NativeBridge {
             if (raw is! Map) continue;
             final name = (raw['name'] ?? '').toString();
             final low = name.toLowerCase();
-            if (low.endsWith('.exe') || low.endsWith('.zip')) {
+            final arch=Abi.current()==Abi.windowsArm64||Abi.current()==Abi.linuxArm64?'arm64':'x64';
+            final os=Platform.isLinux?'linux':'windows';
+            if(low.contains('$os-$arch') && (low.endsWith('.exe')||low.endsWith('.zip')||low.endsWith('.tar.gz'))) {
               pkgName = name;
               pkgUrl = (raw['browser_download_url'] ?? '').toString();
               pkgSize = (raw['size'] as num?)?.toInt() ?? 0;
-              if (low.contains('arm64') || low.contains('win')) break;
+              break;
             }
           }
         }
@@ -863,12 +890,9 @@ class NativeBridge {
     required String url,
     required String fileName,
   }) async {
-    if (Platform.isWindows) {
+    if (_desktop) {
       final ok = await openUrl(url);
-      return {
-        'ok': ok,
-        'message': ok ? '已在浏览器开始下载安装包' : '打开下载链接失败',
-      };
+      return {'ok': ok, 'message': ok ? '已在浏览器开始下载安装包' : '打开下载链接失败'};
     }
     final map = await _channel.invokeMapMethod<String, dynamic>(
       'startBackgroundUpdateDownload',
@@ -877,8 +901,13 @@ class NativeBridge {
     return map ?? {'ok': false, 'message': '启动下载失败'};
   }
 
+  static Future<String?> stagingRoot() =>
+      _channel.invokeMethod<String>('stagingRoot');
+  static Future<String?> clipboardImage() =>
+      _channel.invokeMethod<String>('clipboardImage');
+
   static Future<void> clearSendCache() async {
-    if (Platform.isWindows) return;
+    if (_desktop) return;
     await _channel.invokeMethod('clearSendCache');
   }
 }

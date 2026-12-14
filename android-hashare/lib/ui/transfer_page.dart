@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:flutter/services.dart';
+
 import 'package:flutter/material.dart';
 
 import '../core/app_controller.dart';
@@ -11,10 +13,12 @@ class TransferPage extends StatefulWidget {
   final bool useTwoColumn;
   final bool hasBottomBar;
   final double hingeGap;
+  final bool active;
   final bool compact;
 
   const TransferPage({
     super.key,
+    this.active = true,
     required this.controller,
     required this.useTwoColumn,
     required this.hasBottomBar,
@@ -38,13 +42,19 @@ class _TransferPageState extends State<TransferPage>
       vsync: this,
       duration: const Duration(milliseconds: 2200),
     );
-    if (!Platform.isWindows) {
+    if ((Platform.isWindows || Platform.isLinux)) {
+      HardwareKeyboard.instance.addHandler(_handleShortcut);
+    }
+    if (!(Platform.isWindows || Platform.isLinux)) {
       _pulseCtrl.repeat();
     }
   }
 
   @override
   void dispose() {
+    if ((Platform.isWindows || Platform.isLinux)) {
+      HardwareKeyboard.instance.removeHandler(_handleShortcut);
+    }
     _pulseCtrl.dispose();
     super.dispose();
   }
@@ -153,10 +163,12 @@ class _TransferPageState extends State<TransferPage>
                 final ip = hostCtrl.text.trim();
                 final port = int.tryParse(portCtrl.text.trim()) ?? 5684;
                 if (ip.isNotEmpty) {
-                  Navigator.pop(
-                    ctx,
-                    (nameCtrl.text.trim(), ip, port, saveToMyDevices),
-                  );
+                  Navigator.pop(ctx, (
+                    nameCtrl.text.trim(),
+                    ip,
+                    port,
+                    saveToMyDevices,
+                  ));
                 }
               },
               child: const Text('选择文件并发送'),
@@ -188,8 +200,9 @@ class _TransferPageState extends State<TransferPage>
   Future<void> _showSaveDeviceDialog({SavedDevice? existing}) async {
     final nameCtrl = TextEditingController(text: existing?.name ?? '');
     final hostCtrl = TextEditingController(text: existing?.host ?? '');
-    final portCtrl =
-        TextEditingController(text: (existing?.port ?? 5684).toString());
+    final portCtrl = TextEditingController(
+      text: (existing?.port ?? 5684).toString(),
+    );
     var kind = existing?.kind ?? 'computer';
     if (!['phone', 'tablet', 'computer', 'unknown'].contains(kind)) {
       kind = 'unknown';
@@ -235,10 +248,7 @@ class _TransferPageState extends State<TransferPage>
                   ),
                 ),
                 const SizedBox(height: 14),
-                Text(
-                  '设备类型',
-                  style: Theme.of(ctx).textTheme.labelMedium,
-                ),
+                Text('设备类型', style: Theme.of(ctx).textTheme.labelMedium),
                 const SizedBox(height: 8),
                 Wrap(
                   spacing: 8,
@@ -469,7 +479,7 @@ class _TransferPageState extends State<TransferPage>
                   if (widget.controller.pendingSharedFiles.isNotEmpty) ...[
                     _buildPendingShareBanner(context),
                     const SizedBox(height: 14),
-                  ] else if (Platform.isWindows) ...[
+                  ] else if ((Platform.isWindows || Platform.isLinux)) ...[
                     _buildDesktopDropHint(context),
                     const SizedBox(height: 14),
                   ],
@@ -570,6 +580,61 @@ class _TransferPageState extends State<TransferPage>
     }
   }
 
+  bool _handleShortcut(KeyEvent event) {
+    if (event is! KeyDownEvent ||
+        event.logicalKey != LogicalKeyboardKey.keyV ||
+        !HardwareKeyboard.instance.isControlPressed ||
+        !HardwareKeyboard.instance.isShiftPressed ||
+        ModalRoute.of(context)?.isCurrent != true ||
+        !widget.active) {
+      return false;
+    }
+    _clipboard();
+    return true;
+  }
+
+  Future<void> _clipboard() async {
+    ClipboardData? data;
+    try {
+      data = await Clipboard.getData(Clipboard.kTextPlain);
+    } on PlatformException {
+      widget.controller.onBannerMessage?.call('无法读取剪贴板，请检查权限', true);
+      return;
+    }
+    if (!mounted) return;
+    final text = data?.text;
+    if ((Platform.isWindows || Platform.isLinux) && (text == null || text.isEmpty)) {
+      widget.controller.onBannerMessage?.call('请先复制文本或链接', true);
+      return;
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('发送剪贴板'),
+        content: Text(
+          text == null || text.isEmpty ? '尝试读取剪贴板图片，添加后请选择接收设备。' : text,
+          maxLines: 7,
+          overflow: TextOverflow.ellipsis,
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('加入待发送'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true && mounted) {
+      await widget.controller.stageClipboard(
+        text == null || text.isEmpty ? null : text,
+      );
+    }
+  }
+
   List<Widget> _buildDeviceListWidgets(
     BuildContext context,
     EngineSnapshot snap,
@@ -577,13 +642,57 @@ class _TransferPageState extends State<TransferPage>
     List<PeerDevice> offlinePeers,
   ) {
     final cs = Theme.of(context).colorScheme;
-    final saved = widget.controller.savedDevices;
-    final nearbyOnline =
-        onlinePeers.where((p) => !widget.controller.isDeviceSaved(p)).toList();
-    final nearbyOffline =
-        offlinePeers.where((p) => !widget.controller.isDeviceSaved(p)).toList();
+    final saved = [...widget.controller.savedDevices];
+    int rank(SavedDevice d) =>
+        widget.controller.findLivePeerForSaved(d)?.online == true ? 0 : 1;
+    saved.sort((a, b) => rank(a).compareTo(rank(b)));
+    final nearbyOnline = onlinePeers
+        .where((p) => !widget.controller.isDeviceSaved(p))
+        .toList();
+    final nearbyOffline = offlinePeers
+        .where((p) => !widget.controller.isDeviceSaved(p))
+        .toList();
 
     return [
+      if (Platform.isAndroid || (Platform.isWindows || Platform.isLinux))
+        Align(
+          alignment: Alignment.centerLeft,
+          child: ActionChip(
+            avatar: const Icon(Icons.content_paste_rounded, size: 18),
+            label: Text((Platform.isWindows || Platform.isLinux) ? '发送剪贴板 · Ctrl+Shift+V' : '发送剪贴板'),
+            onPressed: _clipboard,
+          ),
+        ),
+      for (final job in widget.controller.failedSends)
+        LiquidGlassCard(
+          child: ListTile(
+            leading: Icon(Icons.error_outline, color: cs.error),
+            title: Text(
+              '发送至 ${job.host} 失败',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            subtitle: Text(
+              job.paths.first.split('/').last,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextButton(
+                  onPressed: () => widget.controller.retry(job),
+                  child: const Text('重试'),
+                ),
+                IconButton(
+                  tooltip: '移除任务',
+                  onPressed: () => widget.controller.discardFailure(job),
+                  icon: const Icon(Icons.close),
+                ),
+              ],
+            ),
+          ),
+        ),
       Row(
         children: [
           Icon(Icons.star_rounded, size: 19, color: cs.primary),
@@ -633,14 +742,79 @@ class _TransferPageState extends State<TransferPage>
         ),
         const SizedBox(height: 14),
       ] else ...[
-        for (final dev in saved) ...[
-          _buildSavedDeviceCard(
-            context,
-            dev,
-            widget.controller.findLivePeerForSaved(dev),
+        SizedBox(
+          height: widget.compact ? 100 : 126,
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            itemCount: saved.length,
+            separatorBuilder: (_, _) => const SizedBox(width: 10),
+            itemBuilder: (context, i) {
+              final dev = saved[i];
+              final live = widget.controller.findLivePeerForSaved(dev);
+              final online = live?.online == true;
+              return SizedBox(
+                width: 152,
+                child: LiquidGlassCard(
+                  child: InkWell(
+                    onTap: () => _onTapSavedDevice(dev, live),
+                    onLongPress: () => showModalBottomSheet<void>(
+                      context: context,
+                      builder: (ctx) => SafeArea(
+                        child: _buildSavedDeviceCard(ctx, dev, live),
+                      ),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(
+                                _deviceIconFor(live?.kind ?? dev.kind),
+                                color: cs.primary,
+                              ),
+                              const Spacer(),
+                              IconButton(
+                                tooltip: '管理设备',
+                                visualDensity: VisualDensity.compact,
+                                icon: const Icon(Icons.more_horiz),
+                                onPressed: () => showModalBottomSheet<void>(
+                                  context: context,
+                                  builder: (ctx) => SafeArea(
+                                    child: _buildSavedDeviceCard(
+                                      ctx,
+                                      dev,
+                                      live,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          Text(
+                            dev.displayName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontWeight: FontWeight.bold),
+                          ),
+                          Text(
+                            online ? '● 在线' : '○ 离线 · 可直连',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: online ? cs.primary : cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            },
           ),
-          const SizedBox(height: 10),
-        ],
+        ),
         const SizedBox(height: 6),
       ],
       Row(
@@ -651,8 +825,8 @@ class _TransferPageState extends State<TransferPage>
             child: Text(
               nearbyOnline.isEmpty
                   ? (saved.isNotEmpty && onlinePeers.isNotEmpty
-                      ? '附近其他设备'
-                      : '正在搜索附近设备')
+                        ? '附近其他设备'
+                        : '正在搜索附近设备')
                   : '附近可互传设备 (${nearbyOnline.length})',
               style: Theme.of(context).textTheme.titleMedium
                   ?.copyWith(fontWeight: FontWeight.w700),
@@ -719,7 +893,8 @@ class _TransferPageState extends State<TransferPage>
           borderRadius: 16,
           child: InkWell(
             borderRadius: BorderRadius.circular(16),
-            onTap: () => setState(() => _showInactivePeers = !_showInactivePeers),
+            onTap: () =>
+                setState(() => _showInactivePeers = !_showInactivePeers),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
               child: Row(
@@ -839,142 +1014,144 @@ class _TransferPageState extends State<TransferPage>
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Flexible(
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 11,
-                    vertical: 5,
-                  ),
-                  decoration: BoxDecoration(
-                    color: Colors.white.withValues(alpha: 0.18),
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(
-                      color: Colors.white.withValues(alpha: 0.25),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Flexible(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 5,
                     ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        running
-                            ? Icons.wifi_tethering_rounded
-                            : Icons.wifi_off_rounded,
-                        color: Colors.white,
-                        size: 15,
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.18),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.25),
                       ),
-                      const SizedBox(width: 6),
-                      Flexible(
-                        child: Text(
-                          running ? '监听中 · 端口 ${snap.port}' : '服务已暂停',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          running
+                              ? Icons.wifi_tethering_rounded
+                              : Icons.wifi_off_rounded,
+                          color: Colors.white,
+                          size: 15,
+                        ),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            running ? '监听中 · 端口 ${snap.port}' : '服务已暂停',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
                         ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Switch(
-                value: running,
-                activeThumbColor: Colors.white,
-                activeTrackColor: Colors.white.withValues(alpha: 0.38),
-                inactiveThumbColor: Colors.white70,
-                onChanged: widget.controller.toggleService,
-              ),
-            ],
-          ),
-          SizedBox(height: widget.compact ? 6 : 12),
-          InkWell(
-            onTap: _showRenameDialog,
-            borderRadius: BorderRadius.circular(12),
-            hoverColor: Colors.white.withValues(alpha: 0.12),
-            splashColor: Colors.white.withValues(alpha: 0.22),
-            highlightColor: Colors.white.withValues(alpha: 0.16),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Flexible(
-                    child: Text(
-                      snap.deviceName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: widget.compact ? 19 : 24,
-                        fontWeight: FontWeight.w600,
-                        letterSpacing: -0.3,
-                      ),
+                      ],
                     ),
                   ),
-                  const SizedBox(width: 6),
-                  Icon(
-                    Icons.edit_rounded,
-                    color: Colors.white.withValues(alpha: 0.85),
-                    size: 18,
+                ),
+                const SizedBox(width: 8),
+                Switch(
+                  value: running,
+                  activeThumbColor: Colors.white,
+                  activeTrackColor: Colors.white.withValues(alpha: 0.38),
+                  inactiveThumbColor: Colors.white70,
+                  onChanged: widget.controller.toggleService,
+                ),
+              ],
+            ),
+            SizedBox(height: widget.compact ? 6 : 12),
+            InkWell(
+              onTap: _showRenameDialog,
+              borderRadius: BorderRadius.circular(12),
+              hoverColor: Colors.white.withValues(alpha: 0.12),
+              splashColor: Colors.white.withValues(alpha: 0.22),
+              highlightColor: Colors.white.withValues(alpha: 0.16),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        snap.deviceName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: widget.compact ? 19 : 24,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: -0.3,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Icon(
+                      Icons.edit_rounded,
+                      color: Colors.white.withValues(alpha: 0.85),
+                      size: 18,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              ipText,
+              style: TextStyle(
+                color: Colors.white.withValues(alpha: 0.86),
+                fontSize: 13,
+                fontFamily: 'monospace',
+              ),
+            ),
+            SizedBox(height: widget.compact ? 10 : 16),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                _HeroActionChip(
+                  icon: snap.autoAccept
+                      ? Icons.bolt_rounded
+                      : Icons.verified_user_outlined,
+                  label: snap.autoAccept ? '自动接收：开' : '自动接收：关',
+                  highlighted: snap.autoAccept,
+                  onTap: () =>
+                      widget.controller.setAutoAccept(!snap.autoAccept),
+                ),
+                if (snap.campusMode)
+                  _HeroActionChip(
+                    icon: Icons.travel_explore_rounded,
+                    label:
+                        (snap.probeIps.length + snap.probeSubnets.length) == 0
+                        ? '校园网 IP 探测'
+                        : 'IP 探测 (${snap.probeIps.length + snap.probeSubnets.length})',
+                    highlighted: false,
+                    onTap: _showCampusProbeDialog,
                   ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 4),
-          Text(
-            ipText,
-            style: TextStyle(
-              color: Colors.white.withValues(alpha: 0.86),
-              fontSize: 13,
-              fontFamily: 'monospace',
-            ),
-          ),
-          SizedBox(height: widget.compact ? 10 : 16),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              _HeroActionChip(
-                icon: snap.autoAccept
-                    ? Icons.bolt_rounded
-                    : Icons.verified_user_outlined,
-                label: snap.autoAccept ? '自动接收：开' : '自动接收：关',
-                highlighted: snap.autoAccept,
-                onTap: () => widget.controller.setAutoAccept(!snap.autoAccept),
-              ),
-              if (snap.campusMode)
+                if ((Platform.isWindows || Platform.isLinux))
+                  _HeroActionChip(
+                    icon: Icons.folder_copy_outlined,
+                    label: '选择文件夹',
+                    highlighted: false,
+                    onTap: widget.controller.pickFoldersForPending,
+                  ),
                 _HeroActionChip(
-                  icon: Icons.travel_explore_rounded,
-                  label: (snap.probeIps.length + snap.probeSubnets.length) == 0
-                      ? '校园网 IP 探测'
-                      : 'IP 探测 (${snap.probeIps.length + snap.probeSubnets.length})',
+                  icon: Icons.lan_rounded,
+                  label: '直连 IP 发送',
                   highlighted: false,
-                  onTap: _showCampusProbeDialog,
+                  onTap: _showDirectIpDialog,
                 ),
-              if (Platform.isWindows)
-                _HeroActionChip(
-                  icon: Icons.folder_copy_outlined,
-                  label: '选择文件夹',
-                  highlighted: false,
-                  onTap: widget.controller.pickFoldersForPending,
-                ),
-              _HeroActionChip(
-                icon: Icons.lan_rounded,
-                label: '直连 IP 发送',
-                highlighted: false,
-                onTap: _showDirectIpDialog,
-              ),
-            ],
-          ),
-        ],
-      ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -1060,9 +1237,9 @@ class _TransferPageState extends State<TransferPage>
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  Platform.isWindows
+                  (Platform.isWindows || Platform.isLinux)
                       ? '待发送 ${files.length} 个项目（点击设备发送）'
-                      : '已从系统分享待发送 ${files.length} 个项目',
+                      : '待发送 ${files.length} 个项目',
                   style: TextStyle(
                     color: cs.onPrimaryContainer,
                     fontWeight: FontWeight.w700,
@@ -1121,7 +1298,7 @@ class _TransferPageState extends State<TransferPage>
         ),
       );
     }
-    if (Platform.isWindows) {
+    if ((Platform.isWindows || Platform.isLinux)) {
       return SizedBox(
         width: 24,
         height: 24,
@@ -1151,7 +1328,7 @@ class _TransferPageState extends State<TransferPage>
     return RepaintBoundary(
       child: AnimatedBuilder(
         animation: _pulseCtrl,
-        builder: (_, __) {
+        builder: (_, _) {
           final v = _pulseCtrl.value;
           return SizedBox(
             width: 24,
@@ -1243,8 +1420,28 @@ class _TransferPageState extends State<TransferPage>
             const SizedBox(height: 10),
             ClipRRect(
               borderRadius: BorderRadius.circular(8),
-              child: LinearProgressIndicator(value: pct, minHeight: 4),
+              child: pct == null
+                  ? const LinearProgressIndicator()
+                  : TweenAnimationBuilder<double>(
+                      tween: Tween(end: pct),
+                      duration: Duration(
+                        milliseconds: MediaQuery.disableAnimationsOf(context)
+                            ? 0
+                            : 260,
+                      ),
+                      builder: (_, value, _) =>
+                          LinearProgressIndicator(value: value, minHeight: 7),
+                    ),
             ),
+            if (t.speedKb > 0 && !MediaQuery.disableAnimationsOf(context))
+              _SpeedGraph(
+                key: ValueKey((t.outgoing, t.target)),
+                speed: t.speedKb,
+              ),
+            if (pct != null)
+              Text(
+                '${(pct * 100).toStringAsFixed(1)}% · ${t.files} 个文件${t.speedKb > 0 && t.total > t.written ? " · 预计剩余 ${((t.total - t.written) / (1024 * t.speedKb)).ceil()} 秒" : ""}',
+              ),
             const SizedBox(height: 6),
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -1319,13 +1516,16 @@ class _TransferPageState extends State<TransferPage>
     final online = live?.online == true;
     final shareOff = live != null && !live.online && !live.accepts;
     final host = (live != null && live.host.isNotEmpty) ? live.host : dev.host;
-    final kind = (live != null && live.kind != 'unknown') ? live.kind : dev.kind;
+    final kind = (live != null && live.kind != 'unknown')
+        ? live.kind
+        : dev.kind;
 
     final Color badgeColor = online
         ? Colors.green.shade600
         : (shareOff ? Colors.amber.shade700 : cs.onSurfaceVariant);
-    final String badgeText =
-        online ? '在线 · ${dev.kindLabel}' : (shareOff ? '未开分享' : '离线 · 可直连');
+    final String badgeText = online
+        ? '在线 · ${dev.kindLabel}'
+        : (shareOff ? '未开分享' : '离线 · 可直连');
 
     return FadeSlideIn(
       child: PressScale(
@@ -1346,8 +1546,9 @@ class _TransferPageState extends State<TransferPage>
                     width: 42,
                     height: 42,
                     decoration: BoxDecoration(
-                      color: (online ? cs.primary : cs.outline)
-                          .withValues(alpha: 0.14),
+                      color: (online ? cs.primary : cs.outline).withValues(
+                        alpha: 0.14,
+                      ),
                       borderRadius: BorderRadius.circular(13),
                     ),
                     child: Icon(
@@ -1583,7 +1784,9 @@ class _TransferPageState extends State<TransferPage>
                     icon: Icon(
                       saved ? Icons.star_rounded : Icons.star_outline_rounded,
                       size: 21,
-                      color: saved ? Colors.amber.shade600 : cs.onSurfaceVariant,
+                      color: saved
+                          ? Colors.amber.shade600
+                          : cs.onSurfaceVariant,
                     ),
                   ),
                   const SizedBox(width: 2),
@@ -1710,4 +1913,69 @@ class _HeroActionChip extends StatelessWidget {
       ),
     );
   }
+}
+
+class _SpeedGraph extends StatefulWidget {
+  final int speed;
+  const _SpeedGraph({super.key, required this.speed});
+  @override
+  State<_SpeedGraph> createState() => _SpeedGraphState();
+}
+
+class _SpeedGraphState extends State<_SpeedGraph> {
+  final samples = <int>[];
+  DateTime last = DateTime(0);
+  @override
+  void didUpdateWidget(_SpeedGraph oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final now = DateTime.now();
+    if (now.difference(last).inMilliseconds < 400) return;
+    last = now;
+    if (samples.length >= 32) samples.removeAt(0);
+    samples.add(widget.speed);
+  }
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    height: 32,
+    width: double.infinity,
+    child: CustomPaint(
+      painter: _SpeedLine(
+        List.of(samples),
+        Theme.of(context).colorScheme.primary,
+      ),
+    ),
+  );
+}
+
+class _SpeedLine extends CustomPainter {
+  final List<int> samples;
+  final Color color;
+  _SpeedLine(this.samples, this.color);
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (samples.length < 2) return;
+    final peak = samples.reduce((a, b) => a > b ? a : b);
+    final path = Path();
+    for (var i = 0; i < samples.length; i++) {
+      final x = size.width * (32 - samples.length + i) / 31;
+      final y = size.height - 4 - (size.height - 8) * samples[i] / peak;
+      if (i == 0) {
+        path.moveTo(x, y);
+      } else {
+        path.lineTo(x, y);
+      }
+    }
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = color
+        ..strokeWidth = 2
+        ..style = PaintingStyle.stroke
+        ..strokeJoin = StrokeJoin.round,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_SpeedLine oldDelegate) => true;
 }

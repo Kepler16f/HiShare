@@ -59,15 +59,15 @@ class SavedDevice {
   }
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        'name': name,
-        'originalName': originalName,
-        'host': host,
-        'port': port,
-        'kind': kind,
-        'customName': customName,
-        'savedAtMs': savedAtMs,
-      };
+    'id': id,
+    'name': name,
+    'originalName': originalName,
+    'host': host,
+    'port': port,
+    'kind': kind,
+    'customName': customName,
+    'savedAtMs': savedAtMs,
+  };
 
   SavedDevice copyWith({
     String? id,
@@ -349,6 +349,7 @@ class EngineSnapshot {
   final int deepScanTotal;
   final List<String> localIps;
   final String identityShort;
+  final String pairingKey;
   final List<PeerDevice> peers;
   final PendingConfirm? pendingConfirm;
   final PendingP2pRequest? pendingP2p;
@@ -374,6 +375,7 @@ class EngineSnapshot {
     required this.deepScanTotal,
     required this.localIps,
     required this.identityShort,
+    this.pairingKey='',
     required this.peers,
     required this.pendingConfirm,
     this.pendingP2p,
@@ -383,30 +385,30 @@ class EngineSnapshot {
   });
 
   factory EngineSnapshot.empty() => const EngineSnapshot(
-        running: false,
-        port: 5684,
-        udpPort: 5684,
-        udpBoundPort: 5684,
-        udpFallback: false,
-        deviceName: 'hAshare',
-        destDir: '',
-        autoAccept: false,
-        campusMode: false,
-        probeIps: [],
-        probeSubnets: [],
-        deepScanActive: false,
-        deepScanPrefix: '',
-        deepScanDone: 0,
-        deepScanTotal: 0,
-        localIps: [],
-        identityShort: '',
-        peers: [],
-        pendingConfirm: null,
-        pendingP2p: null,
-        p2pDisconnectSeq: 0,
-        activeTransfers: [],
-        events: [],
-      );
+    running: false,
+    port: 5684,
+    udpPort: 5684,
+    udpBoundPort: 5684,
+    udpFallback: false,
+    deviceName: 'hAshare',
+    destDir: '',
+    autoAccept: false,
+    campusMode: false,
+    probeIps: [],
+    probeSubnets: [],
+    deepScanActive: false,
+    deepScanPrefix: '',
+    deepScanDone: 0,
+    deepScanTotal: 0,
+    localIps: [],
+    identityShort: '',
+    peers: [],
+    pendingConfirm: null,
+    pendingP2p: null,
+    p2pDisconnectSeq: 0,
+    activeTransfers: [],
+    events: [],
+  );
 
   factory EngineSnapshot.fromJson(Map<String, dynamic> j) {
     final rawPeers = (j['peers'] as List?) ?? const [];
@@ -418,16 +420,19 @@ class EngineSnapshot {
     final confirmMap = j['pending_confirm'];
     final p2pMap = j['pending_p2p'];
 
-    final peers = rawPeers
-        .whereType<Map<String, dynamic>>()
-        .map(PeerDevice.fromJson)
-        .toList()
-      ..sort((a, b) {
-        if (a.online != b.online) return a.online ? -1 : 1;
-        final nameCmp = a.name.toLowerCase().compareTo(b.name.toLowerCase());
-        if (nameCmp != 0) return nameCmp;
-        return a.host.compareTo(b.host);
-      });
+    final peers =
+        rawPeers
+            .whereType<Map<String, dynamic>>()
+            .map(PeerDevice.fromJson)
+            .toList()
+          ..sort((a, b) {
+            if (a.online != b.online) return a.online ? -1 : 1;
+            final nameCmp = a.name.toLowerCase().compareTo(
+              b.name.toLowerCase(),
+            );
+            if (nameCmp != 0) return nameCmp;
+            return a.host.compareTo(b.host);
+          });
 
     return EngineSnapshot(
       running: j['running'] == true,
@@ -446,6 +451,7 @@ class EngineSnapshot {
       deepScanDone: (j['deep_scan_done'] as num?)?.toInt() ?? 0,
       deepScanTotal: (j['deep_scan_total'] as num?)?.toInt() ?? 0,
       localIps: rawIps.map((e) => e.toString()).toList(),
+      pairingKey:(j['pairing_key']??'').toString(),
       identityShort: (j['identity_short'] ?? '').toString(),
       peers: peers,
       pendingConfirm: confirmMap is Map<String, dynamic>
@@ -468,6 +474,7 @@ class EngineSnapshot {
 }
 
 class HistoryRecord {
+  final String rowId;
   final String time;
   final String direction;
   final String peer;
@@ -480,6 +487,7 @@ class HistoryRecord {
   final String note;
 
   const HistoryRecord({
+    this.rowId = "",
     required this.time,
     required this.direction,
     required this.peer,
@@ -494,6 +502,7 @@ class HistoryRecord {
 
   factory HistoryRecord.fromJson(Map<String, dynamic> j) {
     return HistoryRecord(
+      rowId: (j["rowId"] ?? "").toString(),
       time: (j['time'] ?? '').toString(),
       direction: (j['direction'] ?? '').toString(),
       peer: (j['peer'] ?? '').toString(),

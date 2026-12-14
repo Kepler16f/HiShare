@@ -43,12 +43,7 @@ typedef _CompleteP2pNative = Int32 Function(
   Pointer<Utf8>,
   Pointer<Utf8>,
 );
-typedef _CompleteP2pDart = int Function(
-  int,
-  int,
-  Pointer<Utf8>,
-  Pointer<Utf8>,
-);
+typedef _CompleteP2pDart = int Function(int, int, Pointer<Utf8>, Pointer<Utf8>);
 
 typedef _SendFilesNative = Int32 Function(Pointer<Utf8>, Uint16, Pointer<Utf8>);
 typedef _SendFilesDart = int Function(Pointer<Utf8>, int, Pointer<Utf8>);
@@ -87,7 +82,9 @@ class HaShareFfi {
   late final _NoArgDart _clearHistory;
 
   HaShareFfi._() {
-    if (Platform.isAndroid) {
+    if(Platform.isLinux){
+      _lib=DynamicLibrary.open('${File(Platform.resolvedExecutable).parent.path}/lib/libhashare_core.so');
+    }else if (Platform.isAndroid) {
       _lib = DynamicLibrary.open('libhashare_core.so');
     } else if (Platform.isWindows) {
       _lib = DynamicLibrary.open('hashare_core.dll');
@@ -95,59 +92,84 @@ class HaShareFfi {
       _lib = DynamicLibrary.process();
     }
 
-    _freeString = _lib
-        .lookupFunction<_FreeStringNative, _FreeStringDart>('hashare_free_string');
+    _freeString = _lib.lookupFunction<_FreeStringNative, _FreeStringDart>(
+      'hashare_free_string',
+    );
     _init = _lib.lookupFunction<_InitNative, _InitDart>('hashare_init');
-    _setNics =
-        _lib.lookupFunction<_StrArgNative, _StrArgDart>('hashare_set_nics');
-    _setDeviceName = _lib
-        .lookupFunction<_StrArgNative, _StrArgDart>('hashare_set_device_name');
-    _setDestDir =
-        _lib.lookupFunction<_StrArgNative, _StrArgDart>('hashare_set_dest_dir');
-    _setAutoAccept = _lib
-        .lookupFunction<_IntArgNative, _IntArgDart>('hashare_set_auto_accept');
-    _setUdpPort =
-        _lib.lookupFunction<_U16ArgNative, _U16ArgDart>('hashare_set_udp_port');
-    _startService = _lib
-        .lookupFunction<_U16ArgNative, _U16ArgDart>('hashare_start_service');
-    _stopService =
-        _lib.lookupFunction<_NoArgNative, _NoArgDart>('hashare_stop_service');
-    _triggerScan =
-        _lib.lookupFunction<_NoArgNative, _NoArgDart>('hashare_trigger_scan');
-    _setCampusMode = _lib
-        .lookupFunction<_IntArgNative, _IntArgDart>('hashare_set_campus_mode');
-    _probeIp =
-        _lib.lookupFunction<_StrArgNative, _StrArgDart>('hashare_probe_ip');
+    _setNics = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+      'hashare_set_nics',
+    );
+    _setDeviceName = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+      'hashare_set_device_name',
+    );
+    _setDestDir = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+      'hashare_set_dest_dir',
+    );
+    _setAutoAccept = _lib.lookupFunction<_IntArgNative, _IntArgDart>(
+      'hashare_set_auto_accept',
+    );
+    _setUdpPort = _lib.lookupFunction<_U16ArgNative, _U16ArgDart>(
+      'hashare_set_udp_port',
+    );
+    _startService = _lib.lookupFunction<_U16ArgNative, _U16ArgDart>(
+      'hashare_start_service',
+    );
+    _stopService = _lib.lookupFunction<_NoArgNative, _NoArgDart>(
+      'hashare_stop_service',
+    );
+    _triggerScan = _lib.lookupFunction<_NoArgNative, _NoArgDart>(
+      'hashare_trigger_scan',
+    );
+    _setCampusMode = _lib.lookupFunction<_IntArgNative, _IntArgDart>(
+      'hashare_set_campus_mode',
+    );
+    _probeIp = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+      'hashare_probe_ip',
+    );
     try {
-      _pingIp =
-          _lib.lookupFunction<_StrArgNative, _StrArgDart>('hashare_ping_ip');
+      _pingIp = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+        'hashare_ping_ip',
+      );
     } catch (_) {
       _pingIp = null;
     }
-    _removeProbeIp = _lib
-        .lookupFunction<_StrArgNative, _StrArgDart>('hashare_remove_probe_ip');
+    _removeProbeIp = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+      'hashare_remove_probe_ip',
+    );
     _removeProbeSubnet = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
-        'hashare_remove_probe_subnet');
-    _startDeepScan = _lib
-        .lookupFunction<_StrArgNative, _StrArgDart>('hashare_start_deep_scan');
-    _stopDeepScan =
-        _lib.lookupFunction<_NoArgNative, _NoArgDart>('hashare_stop_deep_scan');
-    _respondConfirm = _lib.lookupFunction<_RespondConfirmNative,
-        _RespondConfirmDart>('hashare_respond_confirm');
+      'hashare_remove_probe_subnet',
+    );
+    _startDeepScan = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+      'hashare_start_deep_scan',
+    );
+    _stopDeepScan = _lib.lookupFunction<_NoArgNative, _NoArgDart>(
+      'hashare_stop_deep_scan',
+    );
+    _respondConfirm = _lib
+        .lookupFunction<_RespondConfirmNative, _RespondConfirmDart>(
+          'hashare_respond_confirm',
+        );
     _completeP2p = _lib.lookupFunction<_CompleteP2pNative, _CompleteP2pDart>(
-        'hashare_complete_p2p');
-    _cancelRecv =
-        _lib.lookupFunction<_NoArgNative, _NoArgDart>('hashare_cancel_recv');
-    _cancelSend =
-        _lib.lookupFunction<_NoArgNative, _NoArgDart>('hashare_cancel_send');
-    _sendFiles = _lib
-        .lookupFunction<_SendFilesNative, _SendFilesDart>('hashare_send_files');
-    _pollState =
-        _lib.lookupFunction<_GetStrNative, _GetStrDart>('hashare_poll_state');
-    _getHistory =
-        _lib.lookupFunction<_GetStrNative, _GetStrDart>('hashare_get_history');
-    _clearHistory =
-        _lib.lookupFunction<_NoArgNative, _NoArgDart>('hashare_clear_history');
+      'hashare_complete_p2p',
+    );
+    _cancelRecv = _lib.lookupFunction<_NoArgNative, _NoArgDart>(
+      'hashare_cancel_recv',
+    );
+    _cancelSend = _lib.lookupFunction<_NoArgNative, _NoArgDart>(
+      'hashare_cancel_send',
+    );
+    _sendFiles = _lib.lookupFunction<_SendFilesNative, _SendFilesDart>(
+      'hashare_send_files',
+    );
+    _pollState = _lib.lookupFunction<_GetStrNative, _GetStrDart>(
+      'hashare_poll_state',
+    );
+    _getHistory = _lib.lookupFunction<_GetStrNative, _GetStrDart>(
+      'hashare_get_history',
+    );
+    _clearHistory = _lib.lookupFunction<_NoArgNative, _NoArgDart>(
+      'hashare_clear_history',
+    );
   }
 
   static HaShareFfi get instance => _instance ??= HaShareFfi._();
@@ -290,13 +312,22 @@ class HaShareFfi {
 
   int cancelSend() => _cancelSend();
 
+  void setTrusted(Iterable<String> keys){
+    final data=jsonEncode(keys.toList()).toNativeUtf8();
+    try{
+      final rc=_lib.lookupFunction<_StrArgNative,_StrArgDart>('hashare_set_trusted')(data);
+      if(rc!=0) throw StateError('可信公钥无效');
+    }finally{malloc.free(data);}
+  }
+
   int sendFiles({
+    String? pin,
     required String host,
     required int port,
     required List<String> paths,
   }) {
     final pHost = host.toNativeUtf8();
-    final pPaths = jsonEncode(paths).toNativeUtf8();
+    final pPaths = jsonEncode(pin==null?paths:{'paths':paths,'pin':pin}).toNativeUtf8();
     try {
       return _sendFiles(pHost, port, pPaths);
     } finally {
@@ -320,6 +351,20 @@ class HaShareFfi {
         .whereType<Map<String, dynamic>>()
         .map(HistoryRecord.fromJson)
         .toList();
+  }
+
+  bool deleteHistory(Set<String> rows) {
+    final raw = jsonEncode(rows.toList()).toNativeUtf8();
+    try {
+      return _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+            'hashare_delete_history',
+          )(raw) ==
+          0;
+    } on ArgumentError {
+      return false;
+    } finally {
+      malloc.free(raw);
+    }
   }
 
   int clearHistory() => _clearHistory();

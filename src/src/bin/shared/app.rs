@@ -65,7 +65,7 @@ fn silence_stdio() {
 
 fn usage() {
     println!(
-        r#"HiShare —— 华为分享协议实现（同时支持鸿蒙手机 / 鸿蒙 7 与 iPad / iPhone）
+        r#"hAshare —— 华为分享协议实现（同时支持鸿蒙手机 / 鸿蒙 7 与 iPad / iPhone）
 
 命令行用法（hishare-cli.exe）:
   hishare-cli discover [--seconds N]        扫描局域网设备（默认 12 秒）
@@ -691,7 +691,7 @@ fn cmd_tray(args: &[String]) -> ExitCode {
     let cfg = match serve_config(args) {
         Ok(c) => c,
         Err(e) => {
-            hishare::tray::alert_blocking("HiShare 参数错误", &e);
+            hishare::tray::alert_blocking("hAshare 参数错误", &e);
             return ExitCode::from(1);
         }
     };
@@ -708,9 +708,9 @@ fn cmd_tray(args: &[String]) -> ExitCode {
         if !hishare::tray::poke_running_instance() {
 
             hishare::tray::alert_blocking(
-                "HiShare 已经在运行了",
+                "hAshare 已经在运行了",
                 &format!(
-                    "端口 {} 上已经有一个 HiShare 在运行。\n\n\
+                    "端口 {} 上已经有一个 hAshare 在运行。\n\n\
                      图标在任务栏右下角，可能收在 ^ 折叠区里；\n\
                      投递面板在屏幕右下角（托盘菜单「显示投递窗口」可以叫回来）。",
                     cfg.port
@@ -750,7 +750,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
         }
     };
     let dest = cfg.dest();
-    println!("HiShare 接收服务");
+    println!("hAshare 接收服务");
     println!("  名称   : {}", cfg.name);
     println!("  保存到 : {}", dest.display());
     println!("  监听   : 0.0.0.0:{}（所有网卡）", cfg.port);
