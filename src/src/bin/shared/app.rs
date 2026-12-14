@@ -104,9 +104,75 @@ fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     None
 }
 
+fn listen_port(args: &[String], default: u16) -> std::result::Result<u16, String> {
+    let mut port = None;
+    for (index, arg) in args.iter().enumerate() {
+        let value = if arg == "--port" {
+            args.get(index + 1).map(String::as_str).unwrap_or_default()
+        } else if let Some(value) = arg.strip_prefix("--port=") {
+            value
+        } else {
+            continue;
+        };
+        if value.is_empty() || value.starts_with("--") {
+            return Err("--port 需要指定端口（0–65535）".to_string());
+        }
+        let parsed = value
+            .parse::<u16>()
+            .map_err(|_| format!("--port 的端口无效：{value}（应为 0–65535）"))?;
+        port.get_or_insert(parsed);
+    }
+    Ok(port.unwrap_or(default))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::listen_port;
+
+    #[test]
+    fn listen_port_accepts_defaults_and_explicit_values() {
+        assert_eq!(listen_port(&[], 5684).unwrap(), 5684);
+        assert_eq!(listen_port(&[], 0).unwrap(), 0);
+        assert_eq!(listen_port(&["--port=0".into()], 5684).unwrap(), 0);
+        assert_eq!(
+            listen_port(&["--port".into(), "65535".into()], 0).unwrap(),
+            65535
+        );
+    }
+
+    #[test]
+    fn listen_port_rejects_missing_or_invalid_explicit_values() {
+        for args in [
+            vec!["--port"],
+            vec!["--port="],
+            vec!["--port", "--no-discovery"],
+            vec!["--port", "abc"],
+            vec!["--port", "-1"],
+            vec!["--port=65536"],
+            vec!["--port=5684", "--port=abc"],
+        ] {
+            let args: Vec<String> = args.into_iter().map(str::to_string).collect();
+            let error = listen_port(&args, 5684).unwrap_err();
+            assert!(error.starts_with("--port"), "{args:?}: {error}");
+        }
+    }
+}
+
 fn foreign_peer(peer: &str) -> bool {
     match peer.parse::<Ipv4Addr>() {
-        Ok(ip) => !hishare::net::allows(ip),
+        Ok(ip) => {
+            if ip.is_loopback() {
+                return false;
+            }
+            if hishare::net::is_fake_tun_ip(ip) {
+                return true;
+            }
+            if hishare::net::allows(ip) || hishare::net::is_private_lan(ip) {
+                hishare::net::allow_peer_ip(ip);
+                return false;
+            }
+            true
+        }
         Err(_) => false,
     }
 }
@@ -436,9 +502,13 @@ fn send_to_one(files: &[PathBuf], display_name: &str, ip: &str, port: u16) -> Ex
 }
 
 fn cmd_listen(args: &[String]) -> ExitCode {
-    let port: u16 = flag_value(args, "--port")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let port = match listen_port(args, 0) {
+        Ok(port) => port,
+        Err(e) => {
+            eprintln!("[错误] {e}");
+            return ExitCode::from(1);
+        }
+    };
     let dest = flag_value(args, "--dest")
         .map(PathBuf::from)
         .unwrap_or_else(default_dest);
@@ -503,9 +573,7 @@ fn serve_config(args: &[String]) -> std::result::Result<ServeConfig, String> {
         name: flag_value(args, "--name")
             .map(str::to_string)
             .unwrap_or_else(default_device_name),
-        port: flag_value(args, "--port")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(discovery::PORT),
+        port: listen_port(args, discovery::PORT)?,
         no_discovery: args.iter().any(|a| a == "--no-discovery"),
         explicit_dest: flag_value(args, "--dest").map(PathBuf::from),
     })
@@ -521,13 +589,14 @@ fn run_service(cfg: ServeConfig) -> std::result::Result<(), String> {
 
     let listener = Listener::bind("0.0.0.0", cfg.port)
         .map_err(|e| format!("TCP 监听失败: {e}"))?;
+    hishare::net::set_active_listen_port(listener.port);
 
     if let Err(e) = std::fs::create_dir_all(&initial_dest) {
         return Err(format!("创建保存目录失败: {e}"));
     }
 
     if !cfg.no_discovery {
-        spawn_advertiser(identity, cfg.name.clone());
+        spawn_advertiser(identity, cfg.name.clone(), listener.port);
     }
 
     log_line(&format!(
@@ -622,7 +691,7 @@ fn cmd_tray(args: &[String]) -> ExitCode {
     let cfg = match serve_config(args) {
         Ok(c) => c,
         Err(e) => {
-            hishare::tray::alert("HiShare", &e);
+            hishare::tray::alert_blocking("HiShare 参数错误", &e);
             return ExitCode::from(1);
         }
     };
@@ -710,7 +779,7 @@ fn broadcast_text(lans: &[hishare::net::Nic]) -> String {
         .join("、")
 }
 
-fn spawn_advertiser(identity: String, name: String) {
+fn spawn_advertiser(identity: String, name: String, tcp_port: u16) {
     std::thread::spawn(move || {
         let socket = match discovery::DiscoverySocket::bind() {
             Ok(socket) => socket,
@@ -732,16 +801,17 @@ fn spawn_advertiser(identity: String, name: String) {
         ));
 
         let mut last_broadcast = long_ago(10);
-
         let mut last_answer: Vec<(String, Instant)> = Vec::new();
-
+        let mut peer_udp_ports: std::collections::HashMap<Ipv4Addr, u16> =
+            std::collections::HashMap::new();
         let mut seen_hosts: Vec<String> = Vec::new();
-
         let mut last_query = long_ago(60);
+        let mut last_cross_keepalive = long_ago(10);
         let mut last_failures = 0usize;
+        let sweep_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         loop {
-            if let Some((host, data)) = socket.recv() {
+            for (host, src_port, data) in socket.recv_batch_with_port(32) {
                 let Ok(src) = host.parse::<Ipv4Addr>() else {
                     continue;
                 };
@@ -755,8 +825,22 @@ fn spawn_advertiser(identity: String, name: String) {
                     if !peer.id.is_empty() && peer.id == identity {
                         continue;
                     }
+                    if src_port != 0 && src_port != discovery::PORT {
+                        if peer_udp_ports.len() >= 64 {
+                            peer_udp_ports.clear();
+                        }
+                        peer_udp_ports.insert(src, src_port);
+                    }
                     if confirmable {
-                        let _ = socket.transmit(&host, &discovery::discovery_ack(message_id));
+                        let ack = discovery::discovery_ack(message_id);
+                        let _ = socket.transmit_port(&host, src_port, &ack);
+                        if src_port != discovery::PORT {
+                            let _ = socket.transmit(&host, &ack);
+                        }
+                    }
+                    if peer.explicit_off {
+                        hishare::peers::mark_explicit_offline(&peer.id, &peer.host);
+                        continue;
                     }
                     hishare::peers::upsert(
                         &peer.id,
@@ -766,6 +850,9 @@ fn spawn_advertiser(identity: String, name: String) {
                         &peer.kind,
                         peer.accepts,
                     );
+                    if hishare::net::campus_mode() {
+                        discovery::learn_subnet24(src);
+                    }
                     if !seen_hosts.iter().any(|h| *h == peer.host) {
                         if seen_hosts.len() >= 32 {
                             seen_hosts.remove(0);
@@ -803,27 +890,39 @@ fn spawn_advertiser(identity: String, name: String) {
                             }
                             last_answer.push((host.clone(), Instant::now()));
                         }
-                        if let Some(nic) = lans
-                            .iter()
-                            .find(|nic| nic.contains(src))
-                            .or_else(|| lans.first())
-                        {
-                            let me = nic.ip.to_string();
+                        let me = hishare::net::route_local_ip(src)
+                            .map(|ip| ip.to_string())
+                            .or_else(|| {
+                                lans.iter()
+                                    .find(|nic| nic.contains(src))
+                                    .or_else(|| {
+                                        lans.iter().find(|nic| {
+                                            hishare::net::same_campus_class(nic.ip, src)
+                                        })
+                                    })
+                                    .or_else(|| lans.first())
+                                    .map(|nic| nic.ip.to_string())
+                            });
+                        if let Some(me) = me {
                             let answer = discovery::discovery_beacon(
                                 &me,
-                                discovery::PORT,
+                                tcp_port,
                                 &identity,
                                 &name,
                                 false,
                             );
-                            let _ = socket.transmit(&host, &answer);
+                            let _ = socket.transmit_port(&host, src_port, &answer);
+                            if src_port != discovery::PORT {
+                                let _ = socket.transmit(&host, &answer);
+                            }
                         }
                     }
                 }
             }
 
             let force = discovery::take_scan_request();
-            if force || last_broadcast.elapsed() >= Duration::from_millis(900) {
+            let sweep_now = discovery::take_campus_sweep();
+            if force || sweep_now || last_broadcast.elapsed() >= Duration::from_millis(900) {
                 lans = hishare::net::lans();
                 let now = hishare::net::text();
                 if now != shown {
@@ -839,7 +938,7 @@ fn spawn_advertiser(identity: String, name: String) {
                     let be = nic.ip.to_string();
                     let beacon = discovery::discovery_beacon(
                         &be,
-                        discovery::PORT,
+                        tcp_port,
                         &identity,
                         &name,
                         true,
@@ -861,20 +960,151 @@ fn spawn_advertiser(identity: String, name: String) {
                 let query_every = if seen_hosts.is_empty() {
                     Duration::from_millis(1500)
                 } else {
-                    Duration::from_secs(10)
+                    Duration::from_secs(5)
                 };
                 if force || last_query.elapsed() >= query_every {
                     for nic in &lans {
                         let be = nic.ip.to_string();
                         let query = discovery::advertisement_query_harmony(
                             &be,
-                            discovery::PORT,
+                            tcp_port,
                             &identity,
                             &name,
                         );
                         let _ = socket.send(nic.broadcast, &query);
                     }
                     last_query = Instant::now();
+                }
+
+                // Always keep explicitly probed IPs warm (even if campus_mode wasn't toggled),
+                // and when campus_mode is enabled also keep discovered cross-subnet peers warm.
+                let explicit_targets = discovery::probe_ips_snapshot();
+                if (!explicit_targets.is_empty() || hishare::net::campus_mode())
+                    && (force || last_cross_keepalive.elapsed() >= Duration::from_secs(3))
+                {
+                    let mut targets: Vec<Ipv4Addr> = explicit_targets;
+                    if hishare::net::campus_mode() {
+                        for h in &seen_hosts {
+                            if let Ok(ip) = h.parse::<Ipv4Addr>() {
+                                if !lans.iter().any(|nic| nic.contains(ip)) && !targets.contains(&ip)
+                                {
+                                    targets.push(ip);
+                                }
+                            }
+                        }
+                    }
+                    for target in targets {
+                        let me = hishare::net::route_local_ip(target)
+                            .map(|ip| ip.to_string())
+                            .or_else(|| {
+                                lans.iter()
+                                    .find(|nic| nic.contains(target))
+                                    .or_else(|| {
+                                        lans.iter().find(|nic| {
+                                            hishare::net::same_campus_class(nic.ip, target)
+                                        })
+                                    })
+                                    .or_else(|| lans.first())
+                                    .map(|nic| nic.ip.to_string())
+                            });
+                        if let Some(me) = me {
+                            let beacon = discovery::discovery_beacon(
+                                &me, tcp_port, &identity, &name, true,
+                            );
+                            let query = discovery::advertisement_query_harmony(
+                                &me, tcp_port, &identity, &name,
+                            );
+                            let _ = socket.send(target, &beacon);
+                            let _ = socket.send(target, &query);
+                            if let Some(&alt_port) = peer_udp_ports.get(&target) {
+                                let _ = socket.send_to_port(target, alt_port, &beacon);
+                                let _ = socket.send_to_port(target, alt_port, &query);
+                            }
+                        }
+                    }
+                    last_cross_keepalive = Instant::now();
+                }
+
+                if hishare::net::campus_mode() {
+                    if (force || sweep_now)
+                        && !sweep_active.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        if let Ok(tx) = socket.try_clone() {
+                            let lans_snap = lans.clone();
+                            let id_snap = identity.clone();
+                            let name_snap = name.clone();
+                            let flag = sweep_active.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("hishare-campus-sweep".to_string())
+                                .spawn(move || {
+                                    struct Reset(std::sync::Arc<std::sync::atomic::AtomicBool>);
+                                    impl Drop for Reset {
+                                        fn drop(&mut self) {
+                                            self.0
+                                                .store(false, std::sync::atomic::Ordering::SeqCst);
+                                        }
+                                    }
+                                    let _reset = Reset(flag);
+
+                                    let mut subnets: Vec<[u8; 3]> = Vec::new();
+                                    for nic in &lans_snap {
+                                        let o = nic.ip.octets();
+                                        let sub = [o[0], o[1], o[2]];
+                                        if !subnets.contains(&sub) {
+                                            subnets.push(sub);
+                                        }
+                                    }
+                                    for sub in discovery::probe_subnets_snapshot() {
+                                        if !subnets.contains(&sub) {
+                                            subnets.push(sub);
+                                        }
+                                    }
+
+                                    for sub in subnets {
+                                        let sample = Ipv4Addr::new(sub[0], sub[1], sub[2], 1);
+                                        let local_ip = hishare::net::route_local_ip(sample)
+                                            .or_else(|| {
+                                                lans_snap
+                                                    .iter()
+                                                    .find(|n| n.contains(sample))
+                                                    .or_else(|| {
+                                                        lans_snap.iter().find(|n| {
+                                                            hishare::net::same_campus_class(
+                                                                n.ip, sample,
+                                                            )
+                                                        })
+                                                    })
+                                                    .or_else(|| lans_snap.first())
+                                                    .map(|n| n.ip)
+                                            });
+                                        let Some(local_ip) = local_ip else {
+                                            continue;
+                                        };
+                                        let me = local_ip.to_string();
+                                        let beacon = discovery::discovery_beacon(
+                                            &me, tcp_port, &id_snap, &name_snap, true,
+                                        );
+                                        let query = discovery::advertisement_query_harmony(
+                                            &me, tcp_port, &id_snap, &name_snap,
+                                        );
+                                        for host_oct in 1u8..=254u8 {
+                                            let dst =
+                                                Ipv4Addr::new(sub[0], sub[1], sub[2], host_oct);
+                                            if dst == local_ip {
+                                                continue;
+                                            }
+                                            let _ = tx.send(dst, &beacon);
+                                            let _ = tx.send(dst, &query);
+                                            if host_oct % 32 == 0 {
+                                                std::thread::sleep(Duration::from_millis(8));
+                                            }
+                                        }
+                                    }
+                                });
+                        } else {
+                            sweep_active.store(false, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
                 }
                 last_broadcast = Instant::now();
             }

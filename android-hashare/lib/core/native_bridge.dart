@@ -713,7 +713,7 @@ class NativeBridge {
 
   static Future<bool> openAndroidReceiveLocation([String? folderUri]) async =>
       await _channel.invokeMethod<bool>('openReceiveLocation', {
-        if (folderUri != null) 'folderUri': folderUri,
+        'folderUri': ?folderUri,
       }) ??
       false;
 

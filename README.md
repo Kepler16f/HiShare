@@ -1,138 +1,69 @@
-> **Kepler16f 跨平台移植分支（Windows on ARM64 + Android 版 hAshare）**
->
-> 本仓库 Fork 自上游 [SoulLinkIly/HiShare](https://github.com/SoulLinkIly/HiShare)（原作者 **LCH**），遵循原项目 [PolyForm Noncommercial 1.0.0](LICENSE) 许可协议（个人及非商业使用免费）。
->
-> - **Windows on ARM64**：适配 MSVC arch64-pc-windows-msvc 与 Windows SDK ARM64 c.exe，提供 Inno Setup ARM64 安装程序（[installer/HiShare-ARM64.iss](installer/HiShare-ARM64.iss)），并支持校园网跨网段（如 10.194 ↔ 10.195）互通。
-> - **Android 版 hAshare**：位于 [android-hashare/](android-hashare/)，移植 HiShare Rust 核心协议栈为原生 rm64-v8a FFI 库，采用液态玻璃悬浮导航 UI、支持横屏与折叠屏折痕避让、深浅色自适应图标、系统分享菜单、应用内检查更新与后台下载、以及校园网单播探测发现（可与鸿蒙手机 / iPad / Windows HiShare / 其他 hAshare 互通）。
-> - **安装包下载**：见 [Releases](https://github.com/Kepler16f/HiShare/releases)。
+# hAshare
 
----
-# HiShare 1.8.6 · Windows 端
+在 **Android 和 Windows ARM64** 之间通过局域网互传文件。两端可以直接收发，无需注册账号或上传到云盘。手机可以从系统分享面板发送，电脑可以把文件或整个文件夹拖到浮窗上。
 
-在 Windows 上直接和**鸿蒙手机**、**iPad / iPhone** 互传文件。局域网直连，
-不装助手客户端、不登录、不走云盘。纯 Rust，**一个 exe 双击就能用**，
-不需要 .NET / Visual C++ / Python 运行时。
+本项目由 Kepler16f 基于 LCH 的 [HiShare](https://github.com/SoulLinkIly/HiShare) 移植和扩展。Windows 端与 Android 端共用 Rust 传输核心，也可与支持「华为分享」的鸿蒙设备、安装「鸿蒙星河互联」的 iPad 互传。具体兼容性取决于设备和系统版本，iPhone 尚未验证。
 
-- 同一个程序认两类设备：鸿蒙手机（含鸿蒙 7）与 iPad / iPhone
-- 双向：电脑发给设备、设备发给电脑
-- 单文件、多文件、整个文件夹（保留目录结构）
-- 图形界面（托盘 + 拖放浮窗）与命令行，功能等价
+## 下载安装
 
-> **第三方互操作性实现**，与华为、苹果公司无隶属或合作关系，名称仅用来说明能跟谁互通。
-> 个人使用免费，商业使用需授权，见 [LICENSE](LICENSE) / [NOTICE.md](NOTICE.md)。
->
-> 制作者 **LCH** · 项目主页 <https://github.com/SoulLinkIly/HiShare>
+[查看 v0.1.3 发布说明](https://github.com/Kepler16f/HiShare/releases/tag/v0.1.3) · [全部版本](https://github.com/Kepler16f/HiShare/releases)
 
----
+大多数安卓手机和平板请选择 **Android ARM64**。电脑请先在 Windows「设置 → 系统 → 系统信息」查看处理器架构。
 
-## 三分钟上手
+| 设备 | 下载 v0.1.3 |
+| --- | --- |
+| Windows ARM64 电脑 | [安装程序 · EXE](https://github.com/Kepler16f/HiShare/releases/download/v0.1.3/hAshare-0.1.3-windows-arm64-setup.exe) |
+| Android ARM64 · arm64-v8a | [ARM64 APK](https://github.com/Kepler16f/HiShare/releases/download/v0.1.3/hAshare-0.1.3-25-arm64.apk) |
+| Android ARM32 · armeabi-v7a | [ARMv7 APK](https://github.com/Kepler16f/HiShare/releases/download/v0.1.3/hAshare-0.1.3-25-armv7.apk) |
+| Android x86 64 位 | [x86_64 APK](https://github.com/Kepler16f/HiShare/releases/download/v0.1.3/hAshare-0.1.3-25-x86_64.apk) |
+| Android x86 32 位 | [x86 APK](https://github.com/Kepler16f/HiShare/releases/download/v0.1.3/hAshare-0.1.3-25-x86.apk) |
 
-1. 解压整个目录（`bin\` 要和其它文件放一起，别只拖走一个 exe）。
-2. 双击 **`bin\hishare.exe`**。它缩到托盘并开始监听——没有安装步骤，没有配置向导。
-   找不到图标就点托盘左侧的 `^`，它在折叠区里。
-3. 把文件拖到浮窗上，或右键托盘 →「发送目标」里勾一台设备再拖。
+Android 要求 8.0 及以上。四个 APK 均为构建 25。32 位 x86 使用 Flutter JIT Release 引擎，调试功能已关闭，尚未在该架构的设备上实测。Windows x64 用户可查看[上游项目](https://github.com/SoulLinkIly/HiShare)。
 
-接收方向：手机 / iPad 打开「华为分享」（iPad 上是「鸿蒙星河互联」App）并选中本机，
-电脑会弹自绘确认框（**否在左、是在右**，30 秒不操作自动拒绝）。
+> **本地测试进度**　Android ARM64 已构建 0.1.3+26，调整了从桌面、通知和分享面板打开应用时的任务复用逻辑，以解决最近任务中出现多张 hAshare 卡片的问题。尚待真机验证，此改动未包含在上方下载包中。
 
-首次运行 Windows 会问「是否允许访问网络」，**专用和公用都要勾**，否则设备扫不到电脑。
-只用到两个端口：**TCP 5684**（传文件）、**UDP 5684**（找设备）。
+## 第一次互传
 
-每一项功能、每个参数、每个环境变量见 **[使用说明.md](使用说明.md)**。
+1. **连接网络。** 让手机和电脑接入同一个允许设备互访的局域网。电脑可以接网线，手机连接同一路由器的 Wi-Fi。
+2. **启动两端。** 在 Windows 上安装并运行程序，在系统托盘找到图标，允许应用在当前可信网络中通信。首次打开 Android 端时，建议允许通知，方便在后台确认来件。
+3. **选择文件和目标设备。** 从下面任选一个方向试发小文件。接收端出现确认请求时，核对发送设备和文件名后再接收。
 
----
+### 手机发到电脑
 
-## 现在能做什么（真机实测）
+在相册或文件管理器中选中一个或多个文件，点「分享 → hAshare」。等文件暂存完成、出现在待发送列表后，选择电脑发送。也可以直接在 hAshare 内选文件。
 
-| 方向 | 结果 |
-|---|---|
-| 电脑 → 鸿蒙手机 | 通，单文件 14.97 MB/s（193.8 MB）；301 个文件 8.25 秒 |
-| 鸿蒙手机 → 电脑 | 通，19.80 MB/s，MD5 一致；4363 个文件 / 900.3 MB 全部落盘 |
-| 电脑 → iPad | 通，握手 6 ms，小文件端到端 2.6 秒 |
-| iPad → 电脑 | 通，16.97 ~ 22.70 MB/s，MD5 一致 |
-| 手机 + iPad 同时发 | 通，两套密码协商互不干扰 |
-| 文件夹 / 0 字节文件 / 1.1 GB 单文件 | 通（1.1 GB：80.9 秒，14.6 MB/s） |
-| **iPhone** | **没测过**（协议应当与 iPad 相同，但这只是推测） |
+### 电脑发到手机
 
-速度取决于 Wi-Fi 质量，千兆局域网大致是这个量级。完整清单见
-[版本说明.md](版本说明.md) 的「二、这个版本能做什么」与「八、已知问题」。
+将文件或文件夹拖到 Windows 浮窗，选择目标手机。传输完成后，手机在前台会显示应用内提示，在后台会显示系统通知。
 
----
+- 点 **「打开保存位置」** 会尝试在文件管理器中定位接收目录。系统不支持时会回退到文件选择器。
+- 点 **通知正文** 会进入系统文件选择器，初始位置指向接收目录。
+- 在「设置 → 文件保存位置」更改接收目录。在同一页可关闭默认开启的「接收后显示保存位置入口」。
 
-## 两种用法
+## 后台互传与网络排查
 
-**图形界面**（日常用这个）
+**手机退到后台后怎么接收？** 在 Android 控制中心编辑快捷开关，添加 hAshare。开启后，互传服务可在后台运行。若遇到锁屏后离线，请检查系统是否限制了 hAshare 的后台运行或电池使用。
 
-```powershell
-.\bin\hishare.exe
-```
+**设备列表里找不到对方？** 先确认两端的互传服务已开启。检查 Windows 防火墙是否允许应用在当前网络通信。默认使用 UDP 5684 发现设备、TCP 5684 传输文件。访客 Wi-Fi 或开启了客户端隔离的网络可能禁止设备互访。
 
-托盘常驻，双击托盘叫出拖放浮窗。发文件有实时进度浮窗；收到文件在右下角飘一条提示，
-左侧蓝条是倒计时，鼠标停上去会暂停。
+**校园网里两端不在同一网段？** 如果设备之间可以直接访问，但广播发现不到对方，可在 Android 设置中打开「校园网跨网段支持」，添加对端的局域网 IP 进行单播探测。此功能无法绕过网络隔离。
 
-**命令行**（批处理、脚本、无人值守）
+**开着 VPN 时传输中断？** Windows 端优先使用 Wi-Fi 或以太网。若仍提示网络连接更改，请检查 VPN 是否允许访问局域网，并避免在传输时切换网络。当前不支持断点续传，中断后需重新发送。
 
-```powershell
-.\bin\hishare-cli.exe discover --seconds 8          # 扫附近的设备
-.\bin\hishare-cli.exe send --to 192.168.1.20:38400 .\photo.png
-.\bin\hishare-cli.exe send --to-all .\photo.png     # 发给所有已发现设备
-.\bin\hishare-cli.exe serve --dest D:\接收          # 常驻接收
-.\bin\hishare-cli.exe listen --dest D:\接收         # 只收一次
-```
+## 源码与文档
 
-`HISHARE_CONFIRM=0`，或托盘右键勾「自动接收文件」，可跳过接收确认直接收。
+| 入口 | 内容 |
+| --- | --- |
+| [Android 应用](android-hashare/) | Flutter 界面、Kotlin 系统分享、通知与后台服务 |
+| [Android Rust 核心](android-hashare/rust_core/) | 通过 FFI 向应用提供设备发现和文件传输能力 |
+| [Windows 源码](src/) · [构建脚本](src/build.ps1) · [安装脚本](installer/HiShare-ARM64.iss) | Rust 桌面端、命令行工具与 Inno Setup 打包配置 |
+| [x86 引擎工作流](.github/workflows/android-x86.yml) | 在 Linux 上构建 32 位 x86 JIT Release 引擎及配套文件。APK 组装和签名在本地完成 |
+| [使用说明](使用说明.md) · [版本说明](版本说明.md) | 上游 HiShare 1.8.6 的 Windows 操作说明和历史测试记录。当前分支的安装包与更新内容以 Releases 为准 |
 
----
+反馈问题时，请附上两端的设备型号、系统版本、应用版本和构建号，以及发送方向、操作步骤和完整错误提示。后台问题请注明是按 Home 键、划掉最近任务，还是在系统设置中强行停止了应用。
 
-## 想改代码
+## 许可与声明
 
-源码在 `src/`，标准 Cargo 工程。
+本项目沿用上游 [PolyForm Noncommercial 1.0.0](LICENSE) 许可。个人非商业使用免费，商业使用需另行取得授权。详见 [许可与声明](NOTICE.md) 和 [Android 上游声明](android-hashare/NOTICE_UPSTREAM.md)。
 
-```powershell
-.\构建.bat              # 双击也行，等价于 .\src\build.ps1
-.\src\build.ps1 -Test   # 单元测试 + 回环测试（237 单元 + 6 回环）
-```
-
-两个坑：
-
-- 产物 target 目录**必须放纯英文路径**（MinGW 链接器打不开中文目录）；脚本默认落在
-  `%LOCALAPPDATA%\HiShare\build`，构建后自动复制回 `bin\`。
-- 图标和版本资源是 `build.rs` 调 `windres` 编进去的。手敲 `cargo build` 会跳过，
-  产物没图标、版本号为空，**发版请用 `build.ps1`**。
-
-源码不带注释。你手上这份就是全部——只有代码，没有别的解释文件。
-
----
-
-## 文档导航
-
-| 你想做什么 | 看哪份 |
-|---|---|
-| 装上就用 | 本文件 + [使用说明.md](使用说明.md) |
-| 知道 1.8.6 改了什么 | [版本说明.md](版本说明.md) |
-| 核对成品字节数与哈希 | [校验.txt](校验.txt) |
-| 许可与商业授权 | [NOTICE.md](NOTICE.md) / [LICENSE](LICENSE) |
-
----
-
-## 已知限制
-
-- **不支持断点续传**，中断要重发（临时文件以 `.part` 结尾）。
-- **同一台设备同时只能有一个会话**。
-- 设备会开多条 file 连接，当前只用第一条；单连接已能跑满，极限吞吐还有空间。
-- **iPhone 从未实测**。
-- 只支持 Windows 10 / 11（x64），没有 32 位、ARM 与 Linux 版。
-- 公司网络、访客 Wi-Fi 常开「AP 隔离」，设备之间互相看不见，这种网络用不了。
-
----
-
-## 许可
-
-**个人使用免费，商业使用需取得授权。** 许可证为
-[PolyForm Noncommercial 1.0.0](LICENSE)，中文说明与授权联系方式见 [NOTICE.md](NOTICE.md)。
-
-自己用、学习研究、慈善 / 教育 / 公共机构使用都不用申请；公司内部使用、随商品分发、
-做成云服务、交付给客户这类商业用途，需先取得授权。
-
-「华为分享」「鸿蒙 / HarmonyOS」「华为」「iPad / iPhone」等名称是其各自所有者的商标，
-本项目仅用来说明兼容对象，与权利人无隶属、合作或背书关系。
+本项目为第三方互操作实现，与华为、苹果等厂商无隶属、合作或背书关系。相关商标归各自权利人所有。

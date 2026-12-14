@@ -2,7 +2,7 @@
 
 use crate::ui::text::wide;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -31,6 +31,7 @@ const TRAY_UID: u32 = 1;
 
 static HWND_SLOT: AtomicIsize = AtomicIsize::new(0);
 static ICON_SLOT: AtomicIsize = AtomicIsize::new(0);
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 static CONTEXT: Mutex<Option<Context>> = Mutex::new(None);
 static NOTICES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
@@ -232,6 +233,18 @@ pub fn refresh_tooltip() {
     }
 }
 
+unsafe fn tray_icon_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_UID;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = icon;
+    copy_wide(&mut nid.szTip, &format!("HiShare · {}", context_text().name));
+    nid
+}
+
 pub fn enable_dpi_awareness() {
     unsafe {
         let lib = windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide("user32.dll").as_ptr());
@@ -270,6 +283,10 @@ pub fn run_loop() -> i32 {
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
         let class_name = wide("HiShareTrayWindow");
+        TASKBAR_CREATED.store(
+            RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+            Ordering::Relaxed,
+        );
 
         let wc = WNDCLASSW {
             style: 0,
@@ -330,15 +347,7 @@ pub fn run_loop() -> i32 {
         }
         ICON_SLOT.store(icon as isize, Ordering::Relaxed);
 
-        let ctx = context_text();
-        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
-        nid.uID = TRAY_UID;
-        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-        nid.uCallbackMessage = WM_TRAY;
-        nid.hIcon = icon;
-        copy_wide(&mut nid.szTip, &format!("HiShare · {}", ctx.name));
+        let nid = tray_icon_data(hwnd, icon);
         if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
             log_line("失败：Shell_NotifyIcon(NIM_ADD) 返回 0（任务栏不接收图标）");
             return 1;
@@ -369,6 +378,17 @@ pub fn run_loop() -> i32 {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) {
+        let icon = ICON_SLOT.load(Ordering::Relaxed) as HICON;
+        let nid = tray_icon_data(hwnd, icon);
+        if Shell_NotifyIconW(NIM_ADD, &nid) != 0 || Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 {
+            refresh_tooltip();
+        } else {
+            log_line("任务栏重建后未能恢复托盘图标");
+        }
+        return 0;
+    }
+
     match msg {
         WM_TRAY => {
             let event = (lparam & 0xFFFF) as u32;
@@ -424,6 +444,8 @@ fn run_command(hwnd: HWND, id: usize) {
             ID_PICK_DIR => choose_dir(hwnd),
             ID_AUTOSTART => toggle_autostart(hwnd),
             ID_AUTO_ACCEPT => toggle_auto_accept(hwnd),
+            ID_CAMPUS_MODE => toggle_campus_mode(hwnd),
+            ID_CAMPUS_PROBE => prompt_campus_probe(hwnd),
             ID_HISTORY_FILE => {
                 let path = crate::history::log_file();
                 if path.exists() {
@@ -451,7 +473,11 @@ fn run_command(hwnd: HWND, id: usize) {
             ID_TARGET_RESCAN => {
 
                 let devices = crate::peers::prune_offline();
-                crate::discovery::request_scan();
+                if crate::net::campus_mode() {
+                    crate::discovery::request_campus_sweep();
+                } else {
+                    crate::discovery::request_scan();
+                }
                 log_line(&format!("[目标] 重新扫描：清除 {devices} 台离线设备"));
                 let body = if devices == 0 {
                     "所有设备都在线，没有要清的".to_string()
@@ -545,16 +571,30 @@ mod menu_text_tests {
     use crate::peers::PeerInfo;
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn tray_registration_includes_icon_tooltip_and_click_callback() {
+        let nid = unsafe { tray_icon_data(std::ptr::null_mut(), std::ptr::null_mut()) };
+        assert_eq!(nid.cbSize as usize, std::mem::size_of::<NOTIFYICONDATAW>());
+        assert_eq!(nid.uID, TRAY_UID);
+        assert_eq!(nid.uFlags, NIF_ICON | NIF_MESSAGE | NIF_TIP);
+        assert_eq!(nid.uCallbackMessage, WM_TRAY);
+    }
+
     fn peer(name: &str, kind: &str, age: Duration) -> PeerInfo {
+        let seen = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
         PeerInfo {
             id: String::new(),
             name: name.to_string(),
             host: "192.168.1.9".to_string(),
             port: 1234,
             kind: kind.to_string(),
-            seen: Instant::now().checked_sub(age).unwrap_or_else(Instant::now),
+            seen,
             gap: Duration::ZERO,
             accepts: true,
+            accepts_seen: Some(seen),
+            non_accepts_streak: 0,
+            accepts_streak: 1,
+            had_non_accepts: false,
         }
     }
 
@@ -605,7 +645,7 @@ mod menu_text_tests {
             target_summary(&[a.clone(), b], "发送目标："),
             "发送目标：nova 14 Ultra 等 2 台"
         );
-        let offline = peer("息屏手机", "phone", Duration::from_secs(60));
+        let offline = peer("息屏手机", "phone", Duration::from_secs(120));
         assert_eq!(
             target_summary(&[offline], "发送目标："),
             "发送目标：息屏手机（离线）"
@@ -744,7 +784,7 @@ mod menu_text_tests {
 
         crate::peers::upsert("", "在线甲", "10.78.0.1", 4001, "phone", true);
         crate::peers::upsert("", "在线乙", "10.78.0.2", 4002, "tablet", true);
-        crate::peers::upsert_aged("", "熄屏丙", "10.78.0.3", 4003, "phone", Duration::from_secs(30));
+        crate::peers::upsert_aged("", "熄屏丙", "10.78.0.3", 4003, "phone", Duration::from_secs(120));
 
         crate::peers::upsert_aged("", "很久以前", "10.78.0.4", 4004, "phone", Duration::from_secs(3600));
 
@@ -783,7 +823,7 @@ mod menu_text_tests {
             assert!(text.contains("清除选择"), "已经勾了设备，要给清除入口：{text}");
         }
 
-        crate::peers::upsert_aged("", "在线甲", "10.78.0.1", 4001, "phone", Duration::from_secs(30));
+        crate::peers::upsert_aged("", "在线甲", "10.78.0.1", 4001, "phone", Duration::from_secs(120));
         unsafe {
             let menu = build_menu();
             let labels = menu_labels(menu);

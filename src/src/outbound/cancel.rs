@@ -261,7 +261,7 @@ pub(super) fn spawn_control_watch(
                     }
                     4 | 10 => {
                         let payload = if tag == 4 {
-                            net_info_reply(&local)
+                            net_info_reply(&local, None)
                         } else {
                             logical_addr(&local)
                         };

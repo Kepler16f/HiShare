@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rand::RngCore;
@@ -33,6 +34,7 @@ pub struct Peer {
     pub last_seen: Instant,
 
     pub accepts: bool,
+    pub explicit_off: bool,
 }
 
 pub fn is_discovery_packet(data: &[u8]) -> bool {
@@ -100,6 +102,37 @@ pub fn discovery_beacon(local_ip: &str, port: u16, identity: &str, name: &str, d
     }
     out.extend_from_slice(json.as_bytes());
     crate::trace::discovery_build(local_ip, port, name, DEVICE_TYPE_PC);
+    out
+}
+
+/// Builds a goodbye discovery packet signaling that local sharing has been turned off.
+pub fn discovery_goodbye(local_ip: &str, port: u16, identity: &str, name: &str) -> Vec<u8> {
+    let seq_no = (rand::random::<u16>()) as u32;
+    let device_id = format!(r#"{{"UDID":"{identity}"}}"#);
+    let json = format!(
+        concat!(
+            r#"{{"deviceId":{},"devicename":{},"type":{},"hicomversion":"","mode":10,"#,
+            r#""deviceHash":"","serviceData":"port:{},","extendServiceData":"osType:2,nbVer:9,shareOff:1","#,
+            r#""wlanIp":"{}","capabilityBitmap":[0],"bType":5,"seqNo":{}}}"#
+        ),
+        json_string(&device_id),
+        json_string(crate::clip_chars(name, 60)),
+        DEVICE_TYPE_PC,
+        port,
+        local_ip,
+        seq_no
+    );
+
+    let mut out = Vec::with_capacity(32 + json.len());
+    let mut token = [0u8; 4];
+    rand::rngs::OsRng.fill_bytes(&mut token);
+    out.extend_from_slice(&[0x42, 0x02]);
+    out.extend_from_slice(&token);
+    out.extend_from_slice(&[0xBD, 0x02]);
+    out.extend_from_slice(b"device_discover");
+    out.extend_from_slice(&[0x11, 0x32]);
+    out.push(0xFF);
+    out.extend_from_slice(json.as_bytes());
     out
 }
 
@@ -227,11 +260,31 @@ pub fn parse_discovery_beacon(
     host: &str,
     lans: &[crate::net::Nic],
 ) -> Result<(Peer, bool, [u8; 2])> {
+    parse_discovery_beacon_with_policy(
+        data,
+        host,
+        lans,
+        crate::net::campus_mode,
+        crate::net::is_peer_ip_allowed,
+    )
+}
+
+fn parse_discovery_beacon_with_policy(
+    data: &[u8],
+    host: &str,
+    lans: &[crate::net::Nic],
+    campus_enabled: impl Fn() -> bool,
+    peer_is_allowed: impl FnOnce(Ipv4Addr) -> bool,
+) -> Result<(Peer, bool, [u8; 2])> {
     let src: Ipv4Addr = host.parse().map_err(|_| Error::Format)?;
+    if crate::net::is_fake_tun_ip(src) {
+        return Err(Error::Protocol("忽略虚拟 VPN / Fake-IP 地址".into()));
+    }
     if lans.iter().any(|nic| nic.ip == src) {
         return Err(Error::Protocol("本机自己的广播".into()));
     }
-    if !crate::net::campus_allows(lans, src) {
+    let known_peer = peer_is_allowed(src);
+    if !crate::net::campus_allows_with(lans, src, known_peer, &campus_enabled) {
         return Err(Error::Protocol("源地址不在本网段".into()));
     }
     if data.len() < 4 || data[0] >> 6 != 1 || (data[0] & 0x0F) > 8 {
@@ -262,8 +315,12 @@ pub fn parse_discovery_beacon(
     let value: Value = serde_json::from_slice(payload).map_err(|_| Error::Format)?;
     let obj = value.as_object().ok_or(Error::Format)?;
 
-    if obj.get("wlanIp").and_then(|v| v.as_str()) != Some(host) {
-        return Err(Error::Protocol("广播地址与源 IP 不一致".into()));
+    let wlan_ip = obj.get("wlanIp").and_then(|v| v.as_str()).unwrap_or("");
+    if wlan_ip != host {
+        let cross_ok = (campus_enabled() || known_peer) && wlan_ip.parse::<Ipv4Addr>().is_ok();
+        if !cross_ok {
+            return Err(Error::Protocol("广播地址与源 IP 不一致".into()));
+        }
     }
     if obj.get("bType").and_then(|v| v.as_u64()) != Some(5) {
         return Err(Error::Format);
@@ -285,7 +342,14 @@ pub fn parse_discovery_beacon(
         _ => "unknown",
     };
 
-    let accepts = first_cap & SHARE_CAPABILITY_BIT != 0;
+    let extend = obj
+        .get("extendServiceData")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let explicit_off = extend
+        .split(',')
+        .any(|item| item.trim().eq_ignore_ascii_case("shareOff:1"));
+    let accepts = !explicit_off && (first_cap & SHARE_CAPABILITY_BIT != 0);
 
     let service = obj.get("serviceData").and_then(|v| v.as_str()).unwrap_or("");
     let port = service
@@ -312,6 +376,7 @@ pub fn parse_discovery_beacon(
         kind: kind.to_string(),
         last_seen: Instant::now(),
         accepts,
+        explicit_off,
     };
 
     let confirmable = message_type == 0;
@@ -336,16 +401,43 @@ impl DiscoverySocket {
             .set_broadcast(true)
             .map_err(|e| Error::Io(format!("开启广播失败: {e}")))?;
         socket
-            .set_read_timeout(Some(Duration::from_millis(400)))
+            .set_read_timeout(Some(Duration::from_millis(120)))
             .map_err(|e| Error::Io(e.to_string()))?;
+        #[cfg(windows)]
+        {
+            let lans = crate::net::lans();
+            if lans.is_empty() {
+                let _ = socket.join_multicast_v4(&MULTICAST, &Ipv4Addr::UNSPECIFIED);
+            } else {
+                for nic in &lans {
+                    let _ = socket.join_multicast_v4(&MULTICAST, &nic.ip);
+                }
+            }
+        }
+        #[cfg(not(windows))]
         let _ = socket.join_multicast_v4(&MULTICAST, &Ipv4Addr::UNSPECIFIED);
         Ok(Self { socket })
     }
 
+    pub fn try_clone(&self) -> Result<Self> {
+        let socket = self
+            .socket
+            .try_clone()
+            .map_err(|e| Error::Io(format!("克隆发现套接字失败: {e}")))?;
+        Ok(Self { socket })
+    }
+
     pub fn send(&self, dst: Ipv4Addr, data: &[u8]) -> Result<()> {
+        self.send_to_port(dst, PORT, data)
+    }
+
+    pub fn send_to_port(&self, dst: Ipv4Addr, port: u16, data: &[u8]) -> Result<()> {
+        let p = if port == 0 { PORT } else { port };
+        #[cfg(windows)]
+        crate::net::bind_udp_to_physical_if(&self.socket, dst);
         self.socket
-            .send_to(data, SocketAddr::new(IpAddr::V4(dst), PORT))
-            .map_err(|e| Error::Io(format!("发送到 {dst} 失败: {e}")))?;
+            .send_to(data, SocketAddr::new(IpAddr::V4(dst), p))
+            .map_err(|e| Error::Io(format!("发送到 {dst}:{p} 失败: {e}")))?;
         crate::trace::discovery_tx(&dst.to_string(), data);
         Ok(())
     }
@@ -354,16 +446,278 @@ impl DiscoverySocket {
         self.send(unicast_target(target)?, data)
     }
 
+    pub fn transmit_port(&self, target: &str, port: u16, data: &[u8]) -> Result<()> {
+        self.send_to_port(unicast_target(target)?, port, data)
+    }
+
     pub fn recv(&self) -> Option<(String, Vec<u8>)> {
+        self.recv_with_port().map(|(h, _, d)| (h, d))
+    }
+
+    pub fn recv_with_port(&self) -> Option<(String, u16, Vec<u8>)> {
         let mut buf = vec![0u8; 8192];
         match self.socket.recv_from(&mut buf) {
             Ok((n, addr)) => {
                 buf.truncate(n);
-                crate::trace::discovery_rx_raw(&addr.ip().to_string(), &buf);
-                Some((addr.ip().to_string(), buf))
+                let host = addr.ip().to_string();
+                crate::trace::discovery_rx_raw(&host, &buf);
+                Some((host, addr.port(), buf))
             }
             Err(_) => None,
         }
+    }
+
+    pub fn recv_batch(&self, max: usize) -> Vec<(String, Vec<u8>)> {
+        self.recv_batch_with_port(max)
+            .into_iter()
+            .map(|(h, _, d)| (h, d))
+            .collect()
+    }
+
+    pub fn recv_batch_with_port(&self, max: usize) -> Vec<(String, u16, Vec<u8>)> {
+        let mut out = Vec::new();
+        let Some(first) = self.recv_with_port() else {
+            return out;
+        };
+        out.push(first);
+        if max <= 1 {
+            return out;
+        }
+        if self.socket.set_nonblocking(true).is_ok() {
+            while out.len() < max {
+                let mut buf = vec![0u8; 8192];
+                match self.socket.recv_from(&mut buf) {
+                    Ok((n, addr)) => {
+                        buf.truncate(n);
+                        let host = addr.ip().to_string();
+                        crate::trace::discovery_rx_raw(&host, &buf);
+                        out.push((host, addr.port(), buf));
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = self.socket.set_nonblocking(false);
+            let _ = self
+                .socket
+                .set_read_timeout(Some(Duration::from_millis(120)));
+        }
+        out
+    }
+}
+
+struct ProbeStore {
+    ips: Mutex<Vec<Ipv4Addr>>,
+    subnets: Mutex<Vec<[u8; 3]>>,
+    sweep_requested: std::sync::atomic::AtomicBool,
+}
+
+fn probe_store() -> &'static ProbeStore {
+    static STORE: OnceLock<ProbeStore> = OnceLock::new();
+    STORE.get_or_init(|| {
+        let ips = load_probe_ips_disk();
+        for ip in &ips {
+            crate::net::allow_peer_ip(*ip);
+        }
+        let subnets = load_probe_subnets_disk();
+        ProbeStore {
+            ips: Mutex::new(ips),
+            subnets: Mutex::new(subnets),
+            sweep_requested: std::sync::atomic::AtomicBool::new(true),
+        }
+    })
+}
+
+fn load_probe_ips_disk() -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(crate::store::path("probe_ips.json")) {
+        if let Ok(arr) = serde_json::from_str::<Vec<String>>(&text) {
+            for s in arr {
+                if let Ok(ip) = s.trim().parse::<Ipv4Addr>() {
+                    if !out.contains(&ip) && out.len() < 32 {
+                        out.push(ip);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(env_val) = std::env::var("HISHARE_PROBE_IPS") {
+        for part in env_val.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+            if let Ok(ip) = part.trim().parse::<Ipv4Addr>() {
+                if !out.contains(&ip) && out.len() < 32 {
+                    out.push(ip);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn save_probe_ips_disk(ips: &[Ipv4Addr]) {
+    let list: Vec<String> = ips.iter().map(|ip| ip.to_string()).collect();
+    if let Ok(text) = serde_json::to_string(&list) {
+        let _ = std::fs::write(crate::store::path("probe_ips.json"), text);
+    }
+}
+
+fn load_probe_subnets_disk() -> Vec<[u8; 3]> {
+    let Ok(text) = std::fs::read_to_string(crate::store::path("probe_subnets.json")) else {
+        return Vec::new();
+    };
+    let Ok(arr) = serde_json::from_str::<Vec<String>>(&text) else {
+        return Vec::new();
+    };
+    arr.into_iter().filter_map(|s| parse_subnet24(&s)).take(16).collect()
+}
+
+fn save_probe_subnets_disk(subnets: &[[u8; 3]]) {
+    let list: Vec<String> = subnets
+        .iter()
+        .map(|s| format!("{}.{}.{}", s[0], s[1], s[2]))
+        .collect();
+    if let Ok(text) = serde_json::to_string(&list) {
+        let _ = std::fs::write(crate::store::path("probe_subnets.json"), text);
+    }
+}
+
+pub fn parse_subnet24(raw: &str) -> Option<[u8; 3]> {
+    let clean = raw
+        .trim()
+        .trim_end_matches("/24")
+        .trim_end_matches(".*")
+        .trim_end_matches('.');
+    let parts: Vec<&str> = clean.split('.').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let a = parts[0].parse::<u8>().ok()?;
+    let b = parts[1].parse::<u8>().ok()?;
+    let c = parts[2].parse::<u8>().ok()?;
+    if a == 0 || a == 127 || a >= 224 {
+        return None;
+    }
+    Some([a, b, c])
+}
+
+pub fn request_campus_sweep() {
+    probe_store()
+        .sweep_requested
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    request_scan();
+}
+
+pub fn take_campus_sweep() -> bool {
+    probe_store()
+        .sweep_requested
+        .swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+pub fn probe_ips_snapshot() -> Vec<Ipv4Addr> {
+    probe_store()
+        .ips
+        .lock()
+        .map(|v| v.clone())
+        .unwrap_or_default()
+}
+
+pub fn probe_subnets_snapshot() -> Vec<[u8; 3]> {
+    probe_store()
+        .subnets
+        .lock()
+        .map(|v| v.clone())
+        .unwrap_or_default()
+}
+
+pub fn learn_subnet24(ip: Ipv4Addr) {
+    if !crate::net::is_private_lan(ip) {
+        return;
+    }
+    let store = probe_store();
+    if store.ips.lock().map(|l| l.contains(&ip)).unwrap_or(false) {
+        return;
+    }
+    let o = ip.octets();
+    let prefix = [o[0], o[1], o[2]];
+    let lans = crate::net::lans();
+    if lans.iter().any(|nic| {
+        let no = nic.ip.octets();
+        no[0] == prefix[0] && no[1] == prefix[1] && no[2] == prefix[2]
+    }) {
+        return;
+    }
+    let mut added = false;
+    if let Ok(mut list) = store.subnets.lock() {
+        if !list.contains(&prefix) {
+            if list.len() >= 16 {
+                list.remove(0);
+            }
+            list.push(prefix);
+            added = true;
+        }
+        if added {
+            save_probe_subnets_disk(&list);
+        }
+    }
+}
+
+pub fn add_probe_target(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if let Ok(addr) = trimmed.parse::<Ipv4Addr>() {
+        if !crate::net::is_private_lan(addr) {
+            return Err("请输入局域网 / 校园网私网 IPv4 地址（如 10.195.12.88）".to_string());
+        }
+        crate::net::allow_peer_ip(addr);
+        let store = probe_store();
+        if let Ok(mut list) = store.ips.lock() {
+            if !list.contains(&addr) {
+                if list.len() >= 32 {
+                    list.remove(0);
+                }
+                list.push(addr);
+            }
+            save_probe_ips_disk(&list);
+        }
+        request_scan();
+        return Ok(addr.to_string());
+    }
+    if let Some(sub24) = parse_subnet24(trimmed) {
+        let store = probe_store();
+        if let Ok(mut list) = store.subnets.lock() {
+            if !list.contains(&sub24) {
+                if list.len() >= 16 {
+                    list.remove(0);
+                }
+                list.push(sub24);
+            }
+            save_probe_subnets_disk(&list);
+        }
+        request_campus_sweep();
+        return Ok(format!("{}.{}.{}.*", sub24[0], sub24[1], sub24[2]));
+    }
+    Err("格式无效：请输入单 IP（如 10.195.12.88）或 /24 网段（如 10.195.12）".to_string())
+}
+
+pub fn clear_probe_targets() {
+    let store = probe_store();
+    if let Ok(mut ips) = store.ips.lock() {
+        ips.clear();
+        save_probe_ips_disk(&ips);
+    }
+    if let Ok(mut subs) = store.subnets.lock() {
+        subs.clear();
+        save_probe_subnets_disk(&subs);
+    }
+}
+
+pub fn probe_summary() -> String {
+    let mut items: Vec<String> = probe_subnets_snapshot()
+        .into_iter()
+        .map(|s| format!("{}.{}.{}.*", s[0], s[1], s[2]))
+        .collect();
+    items.extend(probe_ips_snapshot().into_iter().map(|ip| ip.to_string()));
+    if items.is_empty() {
+        "暂无已保存目标".to_string()
+    } else {
+        items.join("、")
     }
 }
 
@@ -463,10 +817,13 @@ mod tests {
     }
 
     #[test]
-    fn foreign_subnet_is_dropped() {
+    fn foreign_subnet_follows_campus_policy() {
         let ip = "172.16.0.9";
         let pkt = discovery_beacon(ip, 41234, "AABB", "nova", false);
-        let err = parse_discovery_beacon(&pkt, ip, &lans()).unwrap_err();
+        let lans = lans();
+        let err = parse_discovery_beacon_with_policy(&pkt, ip, &lans, || false, |_| false)
+            .unwrap_err();
         assert!(err.to_string().contains("网段"), "{err}");
+        assert!(parse_discovery_beacon_with_policy(&pkt, ip, &lans, || true, |_| false).is_ok());
     }
 }

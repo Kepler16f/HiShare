@@ -69,6 +69,7 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
         when (call.method) {
             "getDeviceInfo" -> {
                 val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                if (prefs.contains("receive_browser")) prefs.edit().remove("receive_browser").apply()
                 val dataDir = File(filesDir, "hashare").apply { mkdirs() }
                 val recvDir = File(
                     getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir,
@@ -207,9 +208,7 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
                 val folder = call.argument<String>("folderUri")?.let(Uri::parse)
                     ?: configuredReceiveFolder()
                 val activity = ShareEngine.visibleActivity
-                result.success(activity != null && receiveLocationIntents(folder).any { intent ->
-                    runCatching { activity.startActivity(intent) }.isSuccess
-                })
+                result.success(activity != null && ReceiveLocation.open(activity, folder))
             }
 
             "copyToClipboard" -> {
@@ -488,20 +487,6 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
         }.getOrElse { defaultReceiveFolder() }
     }
 
-    private fun receiveLocationIntents(folder: Uri): List<Intent> = listOf(
-        Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(folder, DocumentsContract.Document.MIME_TYPE_DIR)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            if (DocumentsContract.isTreeUri(folder)) addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        },
-        Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-            putExtra(DocumentsContract.EXTRA_INITIAL_URI, folder)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-    )
-
     private fun exportFilesToDownloads(paths: List<String>): List<Map<String, String>?> {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val customTreeStr = prefs.getString(KEY_CUSTOM_SAVE_TREE_URI, null)
@@ -614,11 +599,9 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
             }
             manager.createNotificationChannel(channel)
 
-            val folderIntent = receiveFolder?.let { folder ->
-                receiveLocationIntents(folder).asReversed()
-                    .firstOrNull { it.resolveActivity(packageManager) != null }
-            }
-            var tapIntent: Intent? = folderIntent
+            val folderIntent = receiveFolder?.let { ReceiveLocationActivity.intentFor(this, it) }
+            var tapIntent: Intent? = receiveFolder?.let(ReceiveLocation::picker)
+                ?.takeIf { it.resolveActivity(packageManager) != null } ?: folderIntent
             if (tapIntent == null && path.isNotBlank()) {
                 val file = File(path)
                 if (file.exists() && file.isFile) {
@@ -652,9 +635,14 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
                 .setAutoCancel(true)
                 .setContentIntent(pendingIntent)
             if (timeoutMs > 0) builder.setTimeoutAfter(timeoutMs)
-            if (folderIntent != null) {
+            if (folderIntent != null && getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .getBoolean(KEY_SHOW_RECEIVE_LOCATION, true)) {
+                val openFolder = PendingIntent.getActivity(
+                    this, notifId.inv(), folderIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
                 builder.addAction(
-                    Notification.Action.Builder(null, "打开保存位置", pendingIntent).build()
+                    Notification.Action.Builder(null, "打开保存位置", openFolder).build()
                 )
             }
 

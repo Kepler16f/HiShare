@@ -251,15 +251,20 @@ mod tests {
     }
 
     fn peer(name: &str, host: &str) -> PeerInfo {
+        let seen = std::time::Instant::now();
         PeerInfo {
             id: String::new(),
             name: name.to_string(),
             host: host.to_string(),
             port: 1,
             kind: "phone".to_string(),
-            seen: std::time::Instant::now(),
+            seen,
             gap: std::time::Duration::ZERO,
             accepts: true,
+            accepts_seen: Some(seen),
+            non_accepts_streak: 0,
+            accepts_streak: 1,
+            had_non_accepts: false,
         }
     }
 

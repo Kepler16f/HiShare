@@ -37,6 +37,7 @@ class ShareForegroundService : Service() {
         var isServiceRequested = false
             private set
         private var startPending = false
+        private var tileStartPending = false
         private var activeService: ShareForegroundService? = null
 
         fun startForActivity(context: Context) {
@@ -48,26 +49,29 @@ class ShareForegroundService : Service() {
         private fun sharingPrefs(context: Context) =
             context.getSharedPreferences(SharePlatform.PREFS_NAME, Context.MODE_PRIVATE)
 
-        fun requestStart(context: Context): Boolean {
+        fun requestStart(context: Context, fromTile: Boolean = false): Boolean {
             if (isServiceRequested) return true
             if (!startPending) {
                 val intent = Intent(context, ShareForegroundService::class.java).setAction(ACTION_START)
                 try {
                     ContextCompat.startForegroundService(context, intent)
-                } catch (_: RuntimeException) {
+                } catch (e: RuntimeException) {
+                    android.util.Log.w("hAshare", "Service start rejected", e)
                     return false
                 }
+                tileStartPending = fromTile
                 startPending = true
             }
             isServiceRequested = true
             sharingPrefs(context).edit().putBoolean(KEY_SHARING_ENABLED, true).apply()
-            ShareTileService.requestSync(context)
+            ShareTileService.requestSync()
             return true
         }
 
         fun requestStop(context: Context): Boolean {
             sharingPrefs(context).edit().putBoolean(KEY_SHARING_ENABLED, false).apply()
             isServiceRequested = false
+            tileStartPending = false
             activeService?.stopSharing()
             return true
         }
@@ -80,7 +84,7 @@ class ShareForegroundService : Service() {
                 isServiceRunning = true
                 service.getSystemService(NotificationManager::class.java)
                     .notify(NOTIFICATION_ID, service.buildNotification(deviceName, port))
-                ShareTileService.requestSync(service)
+                ShareTileService.requestSync()
             } else if (error != 0) {
                 ShareEngine.platform.postTransferNotification("启动互传失败", "错误码 $error", true, "")
                 service.failStart()
@@ -122,8 +126,10 @@ class ShareForegroundService : Service() {
             return START_NOT_STICKY
         }
 
+        val retryTile = tileStartPending
+        tileStartPending = false
         startPending = false
-        if (intent == null) {
+        if (intent == null || intent.action == ACTION_START) {
             isServiceRequested = sharingPrefs(this).getBoolean(KEY_SHARING_ENABLED, false)
         }
         activeService = this
@@ -138,8 +144,12 @@ class ShareForegroundService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-        } catch (_: RuntimeException) {
+        } catch (e: RuntimeException) {
+            android.util.Log.w("hAshare", "Foreground promotion rejected", e)
             failStart()
+            if (!retryTile || !ShareTileService.retryIfListening()) {
+                android.widget.Toast.makeText(this, "系统拒绝启动互传服务", android.widget.Toast.LENGTH_LONG).show()
+            }
             return START_NOT_STICKY
         }
         if (!isServiceRequested) {
@@ -167,7 +177,7 @@ class ShareForegroundService : Service() {
             isServiceRunning = false
             if (!startPending) isServiceRequested = false
             ShareEngine.setCoreEnabled(false)
-            ShareTileService.requestSync(this)
+            ShareTileService.requestSync()
         }
         releaseLocks()
         super.onDestroy()
@@ -180,7 +190,7 @@ class ShareForegroundService : Service() {
         stopWatchingLanChanges()
         releaseLocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
-        ShareTileService.requestSync(this)
+        ShareTileService.requestSync()
         stopSelf()
     }
 

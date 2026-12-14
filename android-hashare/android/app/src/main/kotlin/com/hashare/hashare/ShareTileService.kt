@@ -1,7 +1,8 @@
 package com.hashare.hashare
 
-import android.content.ComponentName
-import android.content.Context
+import android.app.Activity
+import android.app.PendingIntent
+import android.content.Intent
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
@@ -10,14 +11,17 @@ import android.widget.Toast
 class ShareTileService : TileService() {
 
     companion object {
-        fun requestSync(context: Context) {
-            try {
-                requestListeningState(
-                    context.applicationContext,
-                    ComponentName(context.applicationContext, ShareTileService::class.java)
-                )
-            } catch (_: Throwable) {
-            }
+        // Standard tile mode binds on panel expansion, even after process death.
+        private var listening: ShareTileService? = null
+
+        fun requestSync() {
+            listening?.syncTileUi()
+        }
+
+        fun retryIfListening(): Boolean {
+            val tile = listening ?: return false
+            tile.retryFromTile()
+            return true
         }
     }
 
@@ -28,17 +32,38 @@ class ShareTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
+        listening = this
         syncTileUi()
+    }
+
+    override fun onStopListening() {
+        if (listening === this) listening = null
+        super.onStopListening()
     }
 
     override fun onClick() {
         super.onClick()
         if (ShareForegroundService.isServiceRequested) {
             ShareForegroundService.requestStop(this)
-        } else if (!ShareForegroundService.requestStart(this)) {
-            Toast.makeText(this, "无法启动 hAshare 互传服务", Toast.LENGTH_SHORT).show()
+        } else if (!ShareForegroundService.requestStart(this, fromTile = true)) {
+            retryFromTile()
         }
         syncTileUi()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun retryFromTile() {
+        val intent = Intent(this, TileStartActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startActivityAndCollapse(PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE))
+            } else {
+                startActivityAndCollapse(intent)
+            }
+        } catch (e: RuntimeException) {
+            android.util.Log.w("hAshare", "Tile retry rejected", e)
+            Toast.makeText(this, "无法启动互传，请检查后台运行权限", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun syncTileUi() {
@@ -54,5 +79,20 @@ class ShareTileService : TileService() {
             }
         }
         tile.updateTile()
+    }
+}
+
+// Only used when Android denies the direct background start. Never attach Flutter UI.
+class TileStartActivity : Activity() {
+    private var attempted = false
+
+    override fun onPostResume() {
+        super.onPostResume()
+        if (attempted) return
+        attempted = true
+        if (!ShareForegroundService.requestStart(this)) {
+            Toast.makeText(this, "无法启动互传，请检查后台运行权限", Toast.LENGTH_LONG).show()
+        }
+        finish()
     }
 }

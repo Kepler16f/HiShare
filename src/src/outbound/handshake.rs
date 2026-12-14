@@ -22,6 +22,7 @@ pub(super) fn is_private_ipv4(ip: &str) -> bool {
         Ok(addr) => {
             let o = addr.octets();
             o[0] == 10
+                || (o[0] == 100 && (o[1] & 0xC0) == 64)
                 || (o[0] == 172 && (16..=31).contains(&o[1]))
                 || (o[0] == 192 && o[1] == 168)
                 || (o[0] == 169 && o[1] == 254)

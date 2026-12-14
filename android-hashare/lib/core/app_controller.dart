@@ -1035,7 +1035,7 @@ class AppController extends ChangeNotifier {
         final p = ev.savedPaths[i];
         final name = p.split(RegExp(r'[/\\]')).last;
         final exp = i < exported.length ? exported[i] : null;
-        if (Platform.isAndroid && showReceiveLocation) {
+        if (Platform.isAndroid) {
           receiveFolderUri ??= exp?.folderUri;
         }
         recentSaved.insert(
@@ -1079,7 +1079,7 @@ class AppController extends ChangeNotifier {
         receiveCompleted: ev.kind == 'recv_ok',
       );
     }
-    onEventToast?.call(ev, receiveFolderUri);
+    onEventToast?.call(ev, showReceiveLocation ? receiveFolderUri : null);
   }
 
   @override

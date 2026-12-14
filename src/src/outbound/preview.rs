@@ -16,20 +16,24 @@ pub(super) fn file_ms(path: &Path) -> u64 {
         .unwrap_or_else(|| crate::clock::now_millis())
 }
 
-pub(super) fn net_info_reply(local: &str) -> Result<Vec<u8>> {
+pub(super) fn net_info_reply(local: &str, peer_ssid: Option<&str>) -> Result<Vec<u8>> {
     let mut fields = Vec::new();
     fields.extend(crate::tlv_encode(1, b"")?);
     fields.extend(crate::tlv_encode(2, b"")?);
-    fields.extend(crate::tlv_encode(3, b"true")?);
+    if let Some(ssid) = peer_ssid.filter(|s| !s.is_empty()) {
+        fields.extend(crate::tlv_encode(3, ssid.as_bytes())?);
+    } else {
+        fields.extend(crate::tlv_encode(3, b"true")?);
+    }
     fields.extend(crate::tlv_encode(4, local.as_bytes())?);
     crate::tlv_encode(5, &fields)
 }
 
-pub(super) fn net_info_offer(local: &str) -> Result<Vec<u8>> {
+pub(super) fn net_info_offer(local: &str, ssid: &str) -> Result<Vec<u8>> {
     let mut fields = Vec::new();
     fields.extend(crate::tlv_encode(1, b"")?);
     fields.extend(crate::tlv_encode(2, b"")?);
-    fields.extend(crate::tlv_encode(3, b"")?);
+    fields.extend(crate::tlv_encode(3, ssid.as_bytes())?);
     fields.extend(crate::tlv_encode(4, local.as_bytes())?);
     crate::tlv_encode(4, &fields)
 }

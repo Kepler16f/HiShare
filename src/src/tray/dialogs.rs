@@ -245,3 +245,282 @@ fn parse_multi(buffer: &[u16]) -> Vec<PathBuf> {
     }
     names.into_iter().map(|name| dir.join(name)).collect()
 }
+
+pub(super) unsafe fn prompt_campus_probe(owner: HWND) {
+    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetStockObject, COLOR_BTNFACE, DEFAULT_GUI_FONT, HBRUSH,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    const ID_EDIT: isize = 201;
+    const ID_OK: isize = 202;
+    const ID_CLEAR: isize = 203;
+    const ID_CANCEL: isize = 204;
+
+    enum ProbeAction {
+        None,
+        Submit(String),
+        Clear,
+    }
+
+    struct DialogState {
+        edit: HWND,
+        action: ProbeAction,
+        done: bool,
+    }
+
+    unsafe extern "system" fn dlg_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DialogState;
+        match msg {
+            WM_COMMAND => {
+                let id = (wparam & 0xFFFF) as isize;
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    match id {
+                        ID_OK | 1 => {
+                            let mut buf = [0u16; 256];
+                            let n = GetWindowTextW(st.edit, buf.as_mut_ptr(), buf.len() as i32);
+                            let text = if n > 0 {
+                                String::from_utf16_lossy(&buf[..n as usize])
+                            } else {
+                                String::new()
+                            };
+                            st.action = ProbeAction::Submit(text);
+                            st.done = true;
+                            DestroyWindow(hwnd);
+                            return 0;
+                        }
+                        ID_CLEAR => {
+                            st.action = ProbeAction::Clear;
+                            st.done = true;
+                            DestroyWindow(hwnd);
+                            return 0;
+                        }
+                        ID_CANCEL | 2 => {
+                            st.action = ProbeAction::None;
+                            st.done = true;
+                            DestroyWindow(hwnd);
+                            return 0;
+                        }
+                        _ => {}
+                    }
+                }
+                0
+            }
+            WM_CLOSE => {
+                if !ptr.is_null() {
+                    (*ptr).done = true;
+                }
+                DestroyWindow(hwnd);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    let hinst = GetModuleHandleW(std::ptr::null());
+    let cls_name = wide("HiShareCampusProbeDlg");
+    let wc = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(dlg_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: std::ptr::null_mut(),
+        hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+        hbrBackground: (COLOR_BTNFACE as usize + 1) as HBRUSH,
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: cls_name.as_ptr(),
+    };
+    let _ = RegisterClassW(&wc);
+
+    let w = 440i32;
+    let h = 215i32;
+    let sx = GetSystemMetrics(SM_CXSCREEN);
+    let sy = GetSystemMetrics(SM_CYSCREEN);
+    let x = ((sx - w) / 2).max(20);
+    let y = ((sy - h) / 2).max(20);
+
+    let dlg = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
+        cls_name.as_ptr(),
+        wide("校园网单播探测 IP / 网段").as_ptr(),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        x,
+        y,
+        w,
+        h,
+        owner,
+        std::ptr::null_mut(),
+        hinst,
+        std::ptr::null(),
+    );
+    if dlg.is_null() {
+        return;
+    }
+
+    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    GetClientRect(dlg, &mut rc);
+    let cw = (rc.right - rc.left).max(380);
+    let font = GetStockObject(DEFAULT_GUI_FONT as i32);
+
+    let prompt_lbl = CreateWindowExW(
+        0,
+        wide("STATIC").as_ptr(),
+        wide("输入对方单 IP（如 10.195.12.88）或 /24 网段（如 10.195.12）：").as_ptr(),
+        WS_CHILD | WS_VISIBLE,
+        16,
+        14,
+        cw - 32,
+        22,
+        dlg,
+        std::ptr::null_mut(),
+        hinst,
+        std::ptr::null(),
+    );
+    SendMessageW(prompt_lbl, WM_SETFONT, font as WPARAM, 1);
+
+    let edit = CreateWindowExW(
+        WS_EX_CLIENTEDGE,
+        wide("EDIT").as_ptr(),
+        wide("").as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        16,
+        42,
+        cw - 32,
+        26,
+        dlg,
+        ID_EDIT as HMENU,
+        hinst,
+        std::ptr::null(),
+    );
+    SendMessageW(edit, WM_SETFONT, font as WPARAM, 1);
+
+    let saved_text = format!("已保存：{}", crate::discovery::probe_summary());
+    let saved_lbl = CreateWindowExW(
+        0,
+        wide("STATIC").as_ptr(),
+        wide(&saved_text).as_ptr(),
+        WS_CHILD | WS_VISIBLE,
+        16,
+        78,
+        cw - 32,
+        42,
+        dlg,
+        std::ptr::null_mut(),
+        hinst,
+        std::ptr::null(),
+    );
+    SendMessageW(saved_lbl, WM_SETFONT, font as WPARAM, 1);
+
+    let btn_y = (rc.bottom - rc.top - 42).max(126);
+    let btn_clear = CreateWindowExW(
+        0,
+        wide("BUTTON").as_ptr(),
+        wide("清空已保存").as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        16,
+        btn_y,
+        96,
+        28,
+        dlg,
+        ID_CLEAR as HMENU,
+        hinst,
+        std::ptr::null(),
+    );
+    SendMessageW(btn_clear, WM_SETFONT, font as WPARAM, 1);
+
+    let btn_ok = CreateWindowExW(
+        0,
+        wide("BUTTON").as_ptr(),
+        wide("开始探测").as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+        cw - 196,
+        btn_y,
+        86,
+        28,
+        dlg,
+        ID_OK as HMENU,
+        hinst,
+        std::ptr::null(),
+    );
+    SendMessageW(btn_ok, WM_SETFONT, font as WPARAM, 1);
+
+    let btn_cancel = CreateWindowExW(
+        0,
+        wide("BUTTON").as_ptr(),
+        wide("取消").as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        cw - 102,
+        btn_y,
+        86,
+        28,
+        dlg,
+        ID_CANCEL as HMENU,
+        hinst,
+        std::ptr::null(),
+    );
+    SendMessageW(btn_cancel, WM_SETFONT, font as WPARAM, 1);
+
+    let mut state = DialogState {
+        edit,
+        action: ProbeAction::None,
+        done: false,
+    };
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, &mut state as *mut DialogState as isize);
+    SetForegroundWindow(dlg);
+    windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(edit);
+
+    let mut msg: MSG = std::mem::zeroed();
+    while !state.done && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+        if msg.message == WM_KEYDOWN && msg.wParam == 0x0D {
+            SendMessageW(dlg, WM_COMMAND, ID_OK as WPARAM, 0);
+            continue;
+        }
+        if msg.message == WM_KEYDOWN && msg.wParam == 0x1B {
+            SendMessageW(dlg, WM_COMMAND, ID_CANCEL as WPARAM, 0);
+            continue;
+        }
+        if IsDialogMessageW(dlg, &msg) == 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    match state.action {
+        ProbeAction::Submit(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            match crate::discovery::add_probe_target(trimmed) {
+                Ok(added) => {
+                    if !crate::net::campus_mode() {
+                        let _ = crate::net::set_campus_mode(true);
+                    }
+                    crate::discovery::request_campus_sweep();
+                    log_line(&format!("[校园网] 添加单播探测目标：{added}"));
+                    notify(
+                        "正在跨网段单播探测",
+                        &format!("已添加目标 {added} 并开启校园网跨网段支持，请稍候查看设备列表"),
+                    );
+                }
+                Err(err) => {
+                    message_box(owner, &err, MB_OK | MB_ICONWARNING);
+                }
+            }
+        }
+        ProbeAction::Clear => {
+            crate::discovery::clear_probe_targets();
+            log_line("[校园网] 已清空单播探测目标");
+            notify("已清空探测目标", "所有手动保存的跨网段 IP / 网段均已清除");
+        }
+        ProbeAction::None => {}
+    }
+}

@@ -120,6 +120,25 @@ pub fn set_auto_accept(on: bool) -> std::io::Result<()> {
     write_key("auto_accept", serde_json::Value::Bool(on))
 }
 
+fn parse_campus_mode(text: &str) -> Option<bool> {
+    let object = parse_object(text)?;
+    object.get("campus_mode")?.as_bool()
+}
+
+pub fn campus_mode() -> bool {
+    if crate::env::present("HISHARE_CAMPUS") {
+        return true;
+    }
+    std::fs::read_to_string(config_path())
+        .ok()
+        .and_then(|text| parse_campus_mode(&text))
+        .unwrap_or(false)
+}
+
+pub fn set_campus_mode(on: bool) -> std::io::Result<()> {
+    write_key("campus_mode", serde_json::Value::Bool(on))
+}
+
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

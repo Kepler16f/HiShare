@@ -12,6 +12,8 @@ pub(super) const ID_PICK_DIR: usize = 1008;
 pub(super) const ID_AUTOSTART: usize = 1010;
 pub(super) const ID_HISTORY_FILE: usize = 1011;
 pub(super) const ID_AUTO_ACCEPT: usize = 1012;
+pub(super) const ID_CAMPUS_MODE: usize = 1013;
+pub(super) const ID_CAMPUS_PROBE: usize = 1014;
 
 pub(super) const ID_SEND_BASE: usize = 1200;
 
@@ -252,6 +254,21 @@ pub(super) unsafe fn build_menu() -> HMENU {
         wide(&auto_accept_label(accept)).as_ptr(),
     );
 
+    let campus = crate::net::campus_mode();
+    let campus_flags = MF_STRING | if campus { MF_CHECKED } else { 0 };
+    AppendMenuW(
+        menu,
+        campus_flags,
+        ID_CAMPUS_MODE,
+        wide("校园网跨网段支持").as_ptr(),
+    );
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        ID_CAMPUS_PROBE,
+        wide("单播探测 IP / 网段…").as_ptr(),
+    );
+
     let startup = crate::autostart::status();
     let startup_flags = MF_STRING | if startup.on() { MF_CHECKED } else { 0 };
     AppendMenuW(
@@ -335,6 +352,35 @@ pub(super) unsafe fn toggle_auto_accept(hwnd: HWND) {
             message_box(
                 hwnd,
                 &format!("保存自动接收设置失败：\n{e}"),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
+    }
+}
+
+pub(super) unsafe fn toggle_campus_mode(hwnd: HWND) {
+    let next = !crate::net::campus_mode();
+    match crate::net::set_campus_mode(next) {
+        Ok(()) => {
+            log_line(&format!(
+                "[校园网] 跨网段支持{}",
+                if next { "开启" } else { "关闭" }
+            ));
+            if next {
+                crate::discovery::request_campus_sweep();
+                notify(
+                    "校园网跨网段支持已开启",
+                    "已启用跨子网协商适配与单播扫描；可点「单播探测 IP / 网段…」手动唤醒跨网段设备。",
+                );
+            } else {
+                notify("校园网跨网段支持已关闭", "已恢复为仅同网段局域网发现与传输");
+            }
+        }
+        Err(e) => {
+            log_line(&format!("[校园网] 切换失败：{e}"));
+            message_box(
+                hwnd,
+                &format!("保存校园网设置失败：\n{e}"),
                 MB_OK | MB_ICONWARNING,
             );
         }
