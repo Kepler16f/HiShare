@@ -503,7 +503,7 @@ impl DiscoverySocket {
             .set_read_timeout(Some(Duration::from_millis(120)))
             .map_err(|e| Error::Io(e.to_string()))?;
         if !shared_fallback {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux", target_os = "android"))]
             {
                 let lans = crate::net::lans();
                 if lans.is_empty() {
@@ -514,18 +514,7 @@ impl DiscoverySocket {
                     }
                 }
             }
-            #[cfg(target_os = "android")]
-            {
-                let lans = crate::net::lans();
-                if lans.is_empty() {
-                    let _ = socket.join_multicast_v4(&MULTICAST, &Ipv4Addr::UNSPECIFIED);
-                } else {
-                    for nic in &lans {
-                        let _ = socket.join_multicast_v4(&MULTICAST, &nic.ip);
-                    }
-                }
-            }
-            #[cfg(not(any(windows, target_os = "android")))]
+            #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
             {
                 let _ = socket.join_multicast_v4(&MULTICAST, &Ipv4Addr::UNSPECIFIED);
             }
@@ -538,7 +527,6 @@ impl DiscoverySocket {
         })
     }
 
-    #[cfg(target_os = "android")]
     pub(crate) fn refresh_multicast(
         &self,
         previous: &[crate::net::Nic],

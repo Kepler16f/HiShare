@@ -320,6 +320,19 @@ class HaShareFfi {
     );
   }
 
+  void setSavedHosts(Iterable<String> hosts) {
+    if (!Platform.isWindows && !Platform.isLinux) return;
+    final data = jsonEncode(hosts.toList()).toNativeUtf8();
+    try {
+      final rc = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
+        'hashare_set_saved_hosts',
+      )(data);
+      if (rc != 0) throw StateError('同步已保存设备失败');
+    } finally {
+      malloc.free(data);
+    }
+  }
+
   void setTrusted(Iterable<String> keys) {
     final data = jsonEncode(keys.toList()).toNativeUtf8();
     try {

@@ -646,29 +646,26 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       return 0;
     }
 
-    case WM_ENTERSIZEMOVE:
-      in_move_size_loop_ = true;
-      break;
-
-    case WM_EXITSIZEMOVE:
-      in_move_size_loop_ = false;
+    case WM_EXITSIZEMOVE: {
+      const LRESULT result =
+          Win32Window::MessageHandler(hwnd, message, wparam, lparam);
       SaveWindowBounds();
-      break;
+      return result;
+    }
 
     case WM_MOVE:
-      if (!in_move_size_loop_ && ::IsWindowVisible(hwnd) && !::IsIconic(hwnd) &&
+      if (!InMoveSizeLoop() && ::IsWindowVisible(hwnd) && !::IsIconic(hwnd) &&
           !::IsZoomed(hwnd)) {
         CaptureNormalBounds();
       }
       break;
 
     case WM_SIZE:
-      if (!in_move_size_loop_ && ::IsWindowVisible(hwnd)) {
+      if (!InMoveSizeLoop() && ::IsWindowVisible(hwnd)) {
         if (wparam == SIZE_MAXIMIZED) {
           is_maximized_ = true;
           SaveWindowBounds();
         } else if (wparam == SIZE_RESTORED) {
-          CaptureNormalBounds();
           SaveWindowBounds();
         }
       }

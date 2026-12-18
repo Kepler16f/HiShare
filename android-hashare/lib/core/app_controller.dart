@@ -225,6 +225,7 @@ class AppController extends ChangeNotifier {
         tzOffsetSecs: info.tzOffsetSecs,
       );
       _loadOptions(info.dataDir);
+      _ffi.setSavedHosts(savedDevices.map((d) => d.host));
       _ffi.setUdpPort(configuredUdpPort);
       _ffi.setCampusMode(info.campusMode);
 
@@ -418,6 +419,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> _persistSavedDevices() async {
+    _ffi.setSavedHosts(savedDevices.map((d) => d.host));
     try {
       final raw = jsonEncode(savedDevices.map((d) => d.toJson()).toList());
       await NativeBridge.saveSavedDevices(raw);

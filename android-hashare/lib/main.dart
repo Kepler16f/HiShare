@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'core/app_controller.dart';
 import 'core/models.dart';
 import 'core/native_bridge.dart';
+import 'ui/desktop_tabs.dart';
 import 'ui/history_page.dart';
 import 'ui/liquid_glass.dart';
 import 'ui/settings_page.dart';
@@ -258,6 +259,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   bool _confirmSheetOpen = false;
   ModalBottomSheetRoute<void>? _confirmRoute;
   bool? _lastWindowDark;
+  DesktopTabs? _desktopTabs;
+  ({bool rail, bool twoColumns, double gap, bool compact})? _desktopLayout;
 
   static const _navItems = [
     GlassNavItem(
@@ -376,6 +379,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   void _onStateChanged() {
     if (!mounted) return;
+    _desktopTabs = null;
     final canShowUi =
         !Platform.isAndroid ||
         WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
@@ -625,6 +629,45 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
     final titles = ['hAshare', '传输记录', '设置'];
 
+    final desktop = Platform.isWindows || Platform.isLinux;
+    List<Widget> pages() => [
+      TransferPage(
+        active: _tabIndex == 0,
+        controller: _controller,
+        useTwoColumn: useTwoColumn,
+        hasBottomBar: !useSideRail,
+        hingeGap: hingeGap,
+        compact: compact,
+      ),
+      HistoryPage(
+        controller: _controller,
+        useTwoColumn: useTwoColumn,
+        hasBottomBar: !useSideRail,
+        hingeGap: hingeGap,
+        compact: compact,
+      ),
+      SettingsPage(
+        controller: _controller,
+        useTwoColumn: useTwoColumn,
+        hasBottomBar: !useSideRail,
+        hingeGap: hingeGap,
+        compact: compact,
+      ),
+    ];
+    // Flutter still lays out the active page with the new constraints. Avoid
+    // rebuilding its entire widget tree for every pixel inside one layout mode.
+    if (desktop) {
+      final layout = (
+        rail: useSideRail,
+        twoColumns: useTwoColumn,
+        gap: hingeGap,
+        compact: compact,
+      );
+      if (_desktopTabs?.index != _tabIndex || _desktopLayout != layout) {
+        _desktopLayout = layout;
+        _desktopTabs = DesktopTabs(index: _tabIndex, children: pages());
+      }
+    }
     final content = !_controller.initialized
         ? const Center(child: CircularProgressIndicator())
         : _controller.initError != null
@@ -634,33 +677,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               child: Text('核心初始化失败：${_controller.initError}'),
             ),
           )
-        : IndexedStack(
-            index: _tabIndex,
-            children: [
-              TransferPage(
-                active: _tabIndex == 0,
-                controller: _controller,
-                useTwoColumn: useTwoColumn,
-                hasBottomBar: !useSideRail,
-                hingeGap: hingeGap,
-                compact: compact,
-              ),
-              HistoryPage(
-                controller: _controller,
-                useTwoColumn: useTwoColumn,
-                hasBottomBar: !useSideRail,
-                hingeGap: hingeGap,
-                compact: compact,
-              ),
-              SettingsPage(
-                controller: _controller,
-                useTwoColumn: useTwoColumn,
-                hasBottomBar: !useSideRail,
-                hingeGap: hingeGap,
-                compact: compact,
-              ),
-            ],
-          );
+        : _desktopTabs ?? IndexedStack(index: _tabIndex, children: pages());
 
     return LiquidBackground(
       child: Scaffold(
@@ -720,18 +737,20 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               ),
           ],
         ),
-        body: useSideRail
+        // Keep the desktop viewport mounted when the rail moves to the bottom.
+        body: desktop || useSideRail
             ? Row(
                 children: [
-                  LiquidFloatingSideRail(
-                    currentIndex: _tabIndex,
-                    items: _navItems,
-                    compact: compact,
-                    onTap: (i) {
-                      setState(() => _tabIndex = i);
-                      if (i == 1) _controller.refreshHistory();
-                    },
-                  ),
+                  if (useSideRail)
+                    LiquidFloatingSideRail(
+                      currentIndex: _tabIndex,
+                      items: _navItems,
+                      compact: compact,
+                      onTap: (i) {
+                        setState(() => _tabIndex = i);
+                        if (i == 1) _controller.refreshHistory();
+                      },
+                    ),
                   Expanded(
                     child: Center(
                       child: ConstrainedBox(

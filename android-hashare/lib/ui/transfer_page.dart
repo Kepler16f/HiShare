@@ -1606,39 +1606,22 @@ class _TransferPageState extends State<TransferPage>
     final pin = c.paired[dev.id];
     final action = await showModalBottomSheet<String>(
       context: context,
-      constraints: const BoxConstraints(maxWidth: 460),
-      showDragHandle: true,
+      constraints: const BoxConstraints(maxWidth: 464),
+      backgroundColor: Colors.transparent,
+      elevation: 0,
+      showDragHandle: false,
       isScrollControlled: true,
       useSafeArea: true,
       builder: (ctx) => SafeArea(
-        child: SingleChildScrollView(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 14),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                ListTile(
-                  leading: Icon(_deviceIconFor(dev.kind)),
-                  title: Text(dev.displayName),
-                  subtitle: Text(
-                    '${live?.host ?? dev.host} · ${live?.port ?? dev.port}${pin == null ? "" : "\n公钥 ${pin.code}"}',
-                  ),
-                ),
-                const Divider(),
-                for (final option in <(String, IconData, String)>[
-                  ('send', Icons.send_outlined, '发送文件'),
-                  ('ping', Icons.radar_rounded, '探测设备'),
-                  ('edit', Icons.edit_outlined, '编辑设备'),
-                  if (pin != null) ('forget', Icons.shield_outlined, '解除配对和信任'),
-                  ('remove', Icons.delete_outline, '移出我的设备'),
-                ])
-                  ListTile(
-                    leading: Icon(option.$2),
-                    title: Text(option.$3),
-                    onTap: () => Navigator.pop(ctx, option.$1),
-                  ),
-              ],
-            ),
+        top: false,
+        minimum: const EdgeInsets.all(12),
+        child: GlassMenuSurface(
+          child: _DeviceMenu(
+            name: dev.displayName,
+            icon: _deviceIconFor(live?.kind ?? dev.kind),
+            address: '${live?.host ?? dev.host}:${live?.port ?? dev.port}',
+            online: live?.online == true,
+            code: pin?.code,
           ),
         ),
       ),
@@ -1889,4 +1872,179 @@ class _SpeedLine extends CustomPainter {
 
   @override
   bool shouldRepaint(_SpeedLine oldDelegate) => true;
+}
+
+class _DeviceMenu extends StatelessWidget {
+  const _DeviceMenu({
+    required this.name,
+    required this.icon,
+    required this.address,
+    required this.online,
+    required this.code,
+  });
+
+  final String name, address;
+  final IconData icon;
+  final bool online;
+  final String? code;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final muted = cs.onSurface.withValues(alpha: .73);
+    final status = online ? cs.primary : muted;
+    void choose(String key) => Navigator.pop(context, key);
+    Widget secondary(String key, IconData icon, String label) =>
+        FilledButton.tonalIcon(
+          onPressed: () => choose(key),
+          icon: Icon(icon, size: 18),
+          label: Text(label),
+          style: FilledButton.styleFrom(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
+            minimumSize: const Size(0, 48),
+            foregroundColor: cs.onSurface,
+            backgroundColor: cs.primary.withValues(alpha: .1),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+            ),
+          ),
+        );
+    final ping = secondary('ping', Icons.radar_rounded, '探测设备');
+    final edit = secondary('edit', Icons.edit_outlined, '编辑设备');
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(18, 10, 18, 10),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Center(
+            child: Container(
+              width: 36,
+              height: 4,
+              decoration: BoxDecoration(
+                color: cs.onSurface.withValues(alpha: .2),
+                borderRadius: BorderRadius.circular(4),
+              ),
+            ),
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Container(
+                width: 46,
+                height: 46,
+                decoration: BoxDecoration(
+                  color: cs.primary.withValues(alpha: .14),
+                  borderRadius: BorderRadius.circular(15),
+                ),
+                child: Icon(icon, color: cs.primary),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      name,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        height: 1.3,
+                        fontWeight: FontWeight.w700,
+                        color: cs.onSurface,
+                      ),
+                    ),
+                    const SizedBox(height: 5),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 3,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          online ? '● 在线' : '○ 离线',
+                          style: TextStyle(color: status, fontSize: 12),
+                        ),
+                        Text(
+                          address,
+                          style: TextStyle(
+                            color: muted,
+                            fontSize: 12,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (code != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.verified_user_outlined,
+                    color: cs.primary,
+                    size: 16,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '公钥 $code',
+                      style: TextStyle(color: muted, fontSize: 12),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          const SizedBox(height: 18),
+          FilledButton.icon(
+            onPressed: () => choose('send'),
+            style: FilledButton.styleFrom(
+              minimumSize: const Size(0, 48),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+              ),
+            ),
+            icon: const Icon(Icons.send_rounded, size: 18),
+            label: const Text('发送文件'),
+          ),
+          const SizedBox(height: 10),
+          LayoutBuilder(
+            builder: (ctx, box) {
+              if (box.maxWidth <
+                  100 + MediaQuery.textScalerOf(ctx).scale(120)) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [ping, const SizedBox(height: 8), edit],
+                );
+              }
+              return Row(
+                children: [
+                  Expanded(child: ping),
+                  const SizedBox(width: 10),
+                  Expanded(child: edit),
+                ],
+              );
+            },
+          ),
+          Divider(height: 24, color: cs.onSurface.withValues(alpha: .1)),
+          if (code != null)
+            TextButton.icon(
+              onPressed: () => choose('forget'),
+              icon: const Icon(Icons.shield_outlined, size: 18),
+              label: const Text('解除配对和信任'),
+            ),
+          TextButton.icon(
+            onPressed: () => choose('remove'),
+            style: TextButton.styleFrom(foregroundColor: cs.error),
+            icon: const Icon(Icons.delete_outline_rounded, size: 19),
+            label: const Text('移出我的设备'),
+          ),
+        ],
+      ),
+    );
+  }
 }

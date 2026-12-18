@@ -59,13 +59,15 @@ jobs:
       - run: flutter build ${{ matrix.os }} --release
       - if: runner.os == 'Linux'
         run: |
-          cd build/linux/${{ matrix.arch }}/release/bundle
+          bundle="$PWD/build/linux/${{ matrix.arch }}/release/bundle"
+          cd "$bundle"
           file hashare lib/libhashare_core.so
           ldd lib/libhashare_core.so
           timeout 12s xvfb-run -a ./hashare >"$RUNNER_TEMP/start.log" 2>&1 || test $? = 124
           cat "$RUNNER_TEMP/start.log"
           ! grep -E 'Unhandled Exception|Failed to load dynamic library|undefined symbol' "$RUNNER_TEMP/start.log"
-          tar czf "$GITHUB_WORKSPACE/hAshare-linux-${{ matrix.arch }}.tar.gz" .
+          cd "$GITHUB_WORKSPACE/android-hashare"
+          bash linux/package-deb.sh "$bundle" "${{ matrix.arch }}" "$GITHUB_WORKSPACE"
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -75,6 +77,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: hAshare-${{ matrix.os }}-${{ matrix.arch }}
-          path: hAshare-${{ matrix.os }}-${{ matrix.arch }}.*
+          path: ${{ matrix.os == 'linux' && format('hashare_*_{0}.deb', matrix.arch == 'x64' && 'amd64' || 'arm64') || 'hAshare-windows-x64.zip' }}
           if-no-files-found: error
           retention-days: 7

@@ -4,6 +4,7 @@ import 'package:hashare/core/app_controller.dart';
 import 'package:hashare/core/models.dart';
 import 'package:hashare/core/pairing.dart';
 import 'package:hashare/ui/transfer_page.dart';
+import 'package:hashare/ui/liquid_glass.dart';
 
 void main() {
   test('pair cards require LAN IP, valid port, device ID and full key', () {
@@ -57,14 +58,22 @@ void main() {
           'kind': 'phone',
         }),
       ];
+      final mode = size.width == 640
+          ? LiquidGlassMode.off
+          : size.width == 320
+          ? LiquidGlassMode.standard
+          : LiquidGlassMode.ultra;
       await tester.pumpWidget(
-        MaterialApp(
-          theme: ThemeData.dark(),
-          home: Scaffold(
-            body: TransferPage(
-              controller: c,
-              useTwoColumn: size.width > 800,
-              hasBottomBar: true,
+        LiquidGlassScope(
+          mode: mode,
+          child: MaterialApp(
+            theme: size.width == 320 ? ThemeData.light() : ThemeData.dark(),
+            home: Scaffold(
+              body: TransferPage(
+                controller: c,
+                useTwoColumn: size.width > 800,
+                hasBottomBar: true,
+              ),
             ),
           ),
         ),
@@ -75,6 +84,19 @@ void main() {
       await tester.tap(find.byTooltip('管理设备').first);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
+      final sheet = find.byType(GlassMenuSurface);
+      expect(sheet, findsOneWidget);
+      expect(
+        find.descendant(of: sheet, matching: find.byType(BackdropFilter)),
+        mode.enabled ? findsOneWidget : findsNothing,
+      );
+      expect(
+        find.descendant(of: sheet, matching: find.text(name)),
+        findsOneWidget,
+      );
+      expect(find.text('10.194.97.127:5684'), findsOneWidget);
+      expect(find.text('发送文件'), findsOneWidget);
+      expect(find.text('移出我的设备'), findsOneWidget);
       expect(find.text('编辑设备'), findsOneWidget);
       expect(tester.getSize(find.byType(BottomSheet)).height, lessThan(490));
       expect(tester.takeException(), isNull);

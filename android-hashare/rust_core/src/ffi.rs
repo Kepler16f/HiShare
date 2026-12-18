@@ -622,6 +622,33 @@ fn ask_confirm(
     (accepted, drained)
 }
 
+// Owned by the discovery worker, independent of the window lifecycle.
+#[cfg(any(windows, target_os = "linux"))]
+static SAVED_HOSTS: Mutex<Vec<Ipv4Addr>> = Mutex::new(Vec::new());
+
+#[cfg(any(windows, target_os = "linux"))]
+#[no_mangle]
+pub unsafe extern "C" fn hashare_set_saved_hosts(raw: *const c_char) -> i32 {
+    let Some(raw) = cstr_to_string(raw) else { return -1 };
+    let Ok(hosts) = serde_json::from_str::<Vec<String>>(&raw) else { return -2 };
+    let addresses = hosts.iter().filter_map(|h| h.parse::<Ipv4Addr>().ok())
+        .filter(|ip| crate::net::is_private_lan(*ip)).collect();
+    *SAVED_HOSTS.lock().unwrap_or_else(|e| e.into_inner()) = addresses;
+    0
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn refresh_targets(targets: &mut Vec<Ipv4Addr>, lans: &[crate::net::Nic], hosts: &[Ipv4Addr]) {
+    for &ip in hosts {
+        if !targets.contains(&ip)
+            && !lans.iter().any(|n| n.ip == ip || n.broadcast == ip || n.network() == u32::from(ip))
+            && lans.iter().any(|n| n.contains(ip) || crate::net::same_campus_class(n.ip, ip))
+        {
+            targets.push(ip);
+        }
+    }
+}
+
 fn spawn_advertiser(identity: String, socket: discovery::DiscoverySocket) -> std::io::Result<()> {
     engine().discovery_alive.store(true, Ordering::SeqCst);
     std::thread::Builder::new()
@@ -669,6 +696,8 @@ fn spawn_advertiser(identity: String, socket: discovery::DiscoverySocket) -> std
                 std::collections::HashMap::new();
             let mut seen_hosts: Vec<String> = Vec::new();
             let mut last_query = long_ago(60);
+            #[cfg(any(windows, target_os = "linux"))]
+            let mut last_direct = long_ago(10);
             let mut last_cross_keepalive = long_ago(10);
             let mut fast_followup_at: Option<Instant> = None;
 
@@ -807,14 +836,34 @@ fn spawn_advertiser(identity: String, socket: discovery::DiscoverySocket) -> std
                                 socket = replacement;
                             }
                         }
-                        if lans != refreshed || force {
-                            socket.refresh_multicast(&lans, &refreshed);
-                        }
+                    }
+                    let network_changed = lans != refreshed;
+                    if network_changed || force {
+                        socket.refresh_multicast(&lans, &refreshed);
                     }
                     lans = refreshed;
                     let campus = crate::net::campus_mode();
                     // Always probe explicitly saved probe IPs regardless of campus toggle
                     let probe_targets = eng.probe_ips_snapshot();
+
+                    #[cfg(any(windows, target_os = "linux"))]
+                    let probe_targets = {
+                        let mut targets = probe_targets;
+                        // Refresh before the shortest peer expiry (18s), without a subnet sweep.
+                        if network_changed || force || last_direct.elapsed() >= Duration::from_secs(8) {
+                            last_direct = Instant::now();
+                            let saved = SAVED_HOSTS.lock().unwrap_or_else(|e| e.into_inner());
+                            refresh_targets(&mut targets, &lans, &saved);
+                            drop(saved);
+                            let recent: Vec<_> = crate::peers::snapshot().into_iter()
+                                .filter(|p| p.accepts && p.seen.elapsed() < Duration::from_secs(60))
+                                .filter_map(|p| p.host.parse::<Ipv4Addr>().ok())
+                                .filter(|ip| crate::net::is_private_lan(*ip) && lans.iter().any(|n| n.contains(*ip)))
+                                .collect();
+                            refresh_targets(&mut targets, &lans, &recent);
+                        }
+                        targets
+                    };
 
                     // 1. Send LAN broadcasts + HarmonyOS CoAP broadcast query IMMEDIATELY first
                     // so same-subnet devices respond in <20ms without waiting behind any unicast sweep!
@@ -2172,4 +2221,23 @@ pub unsafe extern "C" fn hashare_delete_history(raw: *const c_char) -> i32 {
         Ok(()) => 0,
         Err(_) => { let _ = std::fs::remove_file(temp); -4 }
     }
+}
+
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+#[test]
+fn desktop_keepalive_excludes_self_duplicates_and_unrelated_networks() {
+    let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+    let nic = crate::net::Nic {
+        ip: ip("10.194.1.2"),
+        mask: ip("255.255.255.0"),
+        broadcast: ip("10.194.1.255"),
+    };
+    let mut targets = vec![ip("10.194.1.3")];
+    let hosts = ["10.194.1.2", "10.194.1.3", "10.194.1.4", "10.194.1.4",
+        "10.195.1.5", "10.194.1.255", "10.194.1.0", "192.168.0.1"].map(ip);
+    refresh_targets(&mut targets, &[], &hosts);
+    assert_eq!(targets.len(), 1);
+    refresh_targets(&mut targets, &[nic], &hosts);
+    assert_eq!(targets, [ip("10.194.1.3"), ip("10.194.1.4"), ip("10.195.1.5")]);
 }
