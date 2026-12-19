@@ -184,7 +184,7 @@ pub(super) fn message_box(owner: HWND, text: &str, flags: u32) {
         MessageBoxW(
             owner,
             wide(text).as_ptr(),
-            wide("HiShare").as_ptr(),
+            wide("hAshare").as_ptr(),
             flags,
         );
     }
@@ -221,7 +221,7 @@ pub fn refresh_tooltip() {
     } else {
         target_summary(&targets, "发送给 ")
     };
-    let text = format!("HiShare · {} · {}", ctx.name, target);
+    let text = format!("hAshare · {} · {}", ctx.name, target);
     unsafe {
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -241,7 +241,7 @@ unsafe fn tray_icon_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = icon;
-    copy_wide(&mut nid.szTip, &format!("HiShare · {}", context_text().name));
+    copy_wide(&mut nid.szTip, &format!("hAshare · {}", context_text().name));
     nid
 }
 
@@ -305,7 +305,7 @@ pub fn run_loop() -> i32 {
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
-            wide("HiShare").as_ptr(),
+            wide("hAshare").as_ptr(),
             0,
             0,
             0,
@@ -416,7 +416,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             refresh_tooltip();
             log_line("[启动] 又开了一次，已提示「已在运行」并叫回投递窗");
             notify(
-                "HiShare 已经在运行了",
+                "hAshare 已经在运行了",
                 "图标在屏幕右下角，投递窗口已经帮你叫回来",
             );
             0

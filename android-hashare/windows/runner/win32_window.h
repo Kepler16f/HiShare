@@ -3,6 +3,7 @@
 
 #include <windows.h>
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <string>
@@ -65,6 +66,8 @@ class Win32Window {
   RECT GetClientArea();
 
  protected:
+  bool InMoveSizeLoop() const { return in_move_size_loop_; }
+
   // Processes and route salient window messages for mouse handling,
   // size change and DPI. Delegates handling of these to member overloads that
   // inheriting classes can handle.
@@ -98,6 +101,13 @@ class Win32Window {
 
   // Update the window frame's theme to match the system theme.
   static void UpdateTheme(HWND const window);
+
+  void ResizeChild();
+  void CancelResizeTimer();
+
+  bool in_move_size_loop_ = false;
+  bool resize_timer_pending_ = false;
+  std::chrono::steady_clock::time_point next_resize_{};
 
   bool quit_on_close_ = false;
 

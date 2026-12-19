@@ -81,12 +81,21 @@ install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}
 install(FILES "${FLUTTER_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 
-# Bundle Rust FFI core DLL next to hAshare.exe if present
-set(HASHARE_CORE_DLL "${CMAKE_CURRENT_SOURCE_DIR}/libs/hashare_core.dll")
-if(EXISTS "${HASHARE_CORE_DLL}")
-  install(FILES "${HASHARE_CORE_DLL}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
-    COMPONENT Runtime)
+# Build the core for the selected target, never use a prebuilt DLL of another ABI.
+if(CMAKE_GENERATOR_PLATFORM MATCHES "^[Aa][Rr][Mm]64$")
+  set(RUST_TRIPLE aarch64-pc-windows-msvc)
+else()
+  set(RUST_TRIPLE x86_64-pc-windows-msvc)
 endif()
+set(CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../rust_core")
+set(RUST_OUT "${CMAKE_BINARY_DIR}/rust")
+add_custom_target(hashare_core ALL
+  COMMAND cargo build --release --locked --target "${RUST_TRIPLE}" --target-dir "${RUST_OUT}"
+  WORKING_DIRECTORY "${CORE_DIR}"
+  VERBATIM)
+add_dependencies(${BINARY_NAME} hashare_core)
+install(FILES "${RUST_OUT}/${RUST_TRIPLE}/release/hashare_core.dll"
+  DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)
 
 # Bundle lightweight open-source CJK font (Noto Sans SC subset, SIL OFL 1.1) for Windows UI
 set(HASHARE_WIN_FONT "${CMAKE_CURRENT_SOURCE_DIR}/fonts/NotoSansSC-UI.ttf")

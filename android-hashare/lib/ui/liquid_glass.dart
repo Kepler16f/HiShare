@@ -348,6 +348,51 @@ class _OuterShadowPainter extends CustomPainter {
       old.offset != offset;
 }
 
+/// A single clipped blur for floating menus, separate from scrolling cards.
+class GlassMenuSurface extends StatelessWidget {
+  const GlassMenuSurface({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    const radius = 26.0;
+    final cs = Theme.of(context).colorScheme;
+    final mode = LiquidGlassScope.of(context);
+    final dark = cs.brightness == Brightness.dark;
+    final clear = mode == LiquidGlassMode.ultra;
+    final top = Color.alphaBlend(cs.primary.withValues(alpha: dark ? .14 : .08), cs.surface);
+    final opacity = clear ? .66 : .82;
+    final content = Material(type: MaterialType.transparency, child: child);
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(radius),
+      child: !mode.enabled
+          ? ColoredBox(color: cs.surface, child: content)
+          : BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: clear ? 12 : 20, sigmaY: clear ? 12 : 20),
+              child: CustomPaint(
+                foregroundPainter: _SpecularRimPainter(
+                  radius: radius, isDark: dark, ultra: clear, shaderActive: false,
+                ),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [
+                        top.withValues(alpha: opacity),
+                        cs.surface.withValues(alpha: opacity + .08),
+                      ],
+                    ),
+                  ),
+                  child: content,
+                ),
+              ),
+            ),
+    );
+  }
+}
+
 class LiquidGlassCard extends StatelessWidget {
   final Widget child;
   final double borderRadius;

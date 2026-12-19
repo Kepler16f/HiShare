@@ -49,6 +49,7 @@ class MainActivity : FlutterActivity() {
     private var methodChannel: MethodChannel? = null
     private var pendingPickResult: MethodChannel.Result? = null
     private var pendingDirResult: MethodChannel.Result? = null
+    private val pairScanner = PairScanner(this)
     private val pendingP2pPermCallbacks = mutableListOf<(Boolean) -> Unit>()
     private var activeDownloadId: Long = -1L
     private var activeDownloadFile: File? = null
@@ -60,7 +61,8 @@ class MainActivity : FlutterActivity() {
             if (id != -1L && id == activeDownloadId) {
                 val apkFile = activeDownloadFile
                 activeDownloadId = -1L
-                if (apkFile != null && apkFile.exists()) {
+                getSharedPreferences(PREFS_NAME, 0).edit().remove("updateId").remove("updatePath").apply()
+                if (apkFile != null && apkFile.exists() && downloadStatus(id) == DownloadManager.STATUS_SUCCESSFUL) {
                     installApkFile(apkFile)
                     runOnUiThread {
                         methodChannel?.invokeMethod(
@@ -88,7 +90,20 @@ class MainActivity : FlutterActivity() {
         }
         requestNotificationPermissionIfNeeded()
         registerDownloadReceiver()
+        val prefs = getSharedPreferences(PREFS_NAME, 0)
+        activeDownloadId = prefs.getLong("updateId", -1L)
+        activeDownloadFile = prefs.getString("updatePath", null)?.let { File(it) }
+        if (activeDownloadId >= 0 && downloadStatus(activeDownloadId) !in listOf(
+                DownloadManager.STATUS_PENDING, DownloadManager.STATUS_RUNNING, DownloadManager.STATUS_PAUSED)) {
+            downloadCompleteReceiver.onReceive(this, Intent().putExtra(DownloadManager.EXTRA_DOWNLOAD_ID, activeDownloadId))
+        }
     }
+
+    private fun downloadStatus(id: Long): Int = runCatching {
+        getSystemService(DownloadManager::class.java).query(DownloadManager.Query().setFilterById(id)).use {
+            if (it.moveToFirst()) it.getInt(it.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)) else -1
+        }
+    }.getOrDefault(-1)
 
     override fun onDestroy() {
         if (downloadReceiverRegistered) {
@@ -98,6 +113,7 @@ class MainActivity : FlutterActivity() {
             }
             downloadReceiverRegistered = false
         }
+        pairScanner.close()
         super.onDestroy()
     }
 
@@ -209,6 +225,21 @@ class MainActivity : FlutterActivity() {
                     result.success(enqueueBackgroundApkDownload(url, fileName))
                 }
 
+                "scanPair" -> pairScanner.start(call.argument<Boolean>("gallery") == true, result)
+                "clipboardImage" -> {
+                    val uri = runCatching {
+                        getSystemService(android.content.ClipboardManager::class.java)
+                            .primaryClip?.getItemAt(0)?.uri?.takeIf {
+                                it.scheme == "content" && contentResolver.getType(it)?.startsWith("image/") == true
+                            }
+                    }.getOrNull()
+                    if (uri == null) result.success(null) else Thread {
+                        val path = runCatching {
+                            stageUriToCache(uri, Files.createTempDirectory(sendCacheDir().toPath(), "pick_").toFile())
+                        }.getOrNull()
+                        runOnUiThread { result.success(path) }
+                    }.start()
+                }
                 "clearSendCache" -> {
                     clearSendCacheDir()
                     result.success(true)
@@ -261,34 +292,27 @@ class MainActivity : FlutterActivity() {
             val htmlUrl = json.optString("html_url", "https://github.com/$repo/releases")
             val publishedAt = json.optString("published_at", "").trim()
 
-            var apkUrl: String? = null
-            var apkName: String? = null
-            var apkSize = 0L
-            val assets = json.optJSONArray("assets")
-            if (assets != null) {
-                for (i in 0 until assets.length()) {
-                    val a = assets.getJSONObject(i)
-                    val name = a.optString("name", "")
-                    if (name.lowercase().endsWith(".apk")) {
-                        apkName = name
-                        apkUrl = a.optString("browser_download_url", "")
-                        apkSize = a.optLong("size", 0L)
-                        if (name.lowercase().contains("arm64")) break
-                    }
-                }
-            }
-
-            val hasUpdate = compareSemVer(latestVer, currentVersion) > 0
+            val assets = json.optJSONArray("assets") ?: org.json.JSONArray()
+            val names = (0 until assets.length()).map { assets.getJSONObject(it).optString("name") }
+            val selected = ReleaseApk.choose(names, Build.SUPPORTED_ABIS.toList(), latestVer)
+            val asset = selected?.let { assets.getJSONObject(it.index) }
+            val apkUrl = asset?.optString("browser_download_url")
+            val apkName = selected?.name
+            val apkSize = asset?.optLong("size") ?: 0L
+            @Suppress("DEPRECATION")
+            val installed = packageManager.getPackageInfo(packageName, 0).versionCode
+            val diff = compareSemVer(latestVer, currentVersion)
+            val hasUpdate = diff > 0 || (diff == 0 && (selected?.build ?: 0) > installed)
             mapOf(
                 "ok" to true,
                 "hasUpdate" to hasUpdate,
-                "latestVersion" to latestVer,
+                "latestVersion" to (selected?.let { "$latestVer+${it.build}" } ?: latestVer),
                 "tagName" to tagName,
                 "notes" to notes,
                 "htmlUrl" to htmlUrl,
                 "publishedAt" to publishedAt,
                 "apkUrl" to (apkUrl ?: ""),
-                "apkName" to (apkName ?: "hAshare-$latestVer-arm64.apk"),
+                "apkName" to (apkName ?: ""),
                 "apkSize" to apkSize
             )
         } catch (e: Throwable) {
@@ -316,6 +340,7 @@ class MainActivity : FlutterActivity() {
             val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
             val updateDir = File(dir, "updates").apply { mkdirs() }
             updateDir.listFiles()?.forEach { if (it.name.endsWith(".apk")) it.delete() }
+            require(File(fileName).name == fileName)
             val dstFile = File(updateDir, fileName)
 
             val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
@@ -330,6 +355,8 @@ class MainActivity : FlutterActivity() {
             }
             activeDownloadFile = dstFile
             activeDownloadId = dm.enqueue(req)
+            getSharedPreferences(PREFS_NAME, 0).edit().putLong("updateId", activeDownloadId)
+                .putString("updatePath", dstFile.absolutePath).apply()
             mapOf("ok" to true, "downloadId" to activeDownloadId, "path" to dstFile.absolutePath)
         } catch (e: Throwable) {
             mapOf("ok" to false, "message" to "启动后台下载失败：${e.message ?: "未知错误"}")
@@ -563,6 +590,7 @@ class MainActivity : FlutterActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (pairScanner.consume(requestCode, resultCode, data)) return
         if (requestCode == REQ_PICK_FILES) {
             val res = pendingPickResult
             pendingPickResult = null

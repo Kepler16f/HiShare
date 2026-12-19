@@ -2,6 +2,7 @@ package com.hashare.hashare
 
 import android.content.Context
 import android.os.SystemClock
+import android.provider.Settings
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.dart.DartExecutor
 import io.flutter.plugin.common.MethodCall
@@ -29,13 +30,29 @@ internal object ShareEngine {
     private var coreEnabled = false
     private var requestId = 0
 
-    private data class Confirmation(val title: String, val body: String, val deadline: Long)
+    private data class Confirmation(
+        val id: Long,
+        val title: String,
+        val peerIp: String,
+        val info: String,
+        val size: String,
+        val body: String,
+        val deadline: Long
+    )
     private var pendingConfirmation: Confirmation? = null
+    private var answeredConfirmationId: Long? = null
+    private lateinit var confirmationOverlay: ReceiveConfirmationOverlay
 
     fun get(context: Context): FlutterEngine {
         engine?.let { return it }
         val app = context.applicationContext
         platform = SharePlatform(app)
+        confirmationOverlay = ReceiveConfirmationOverlay(
+            app,
+            ::respondToConfirmation,
+            { _ -> },
+            { _ -> }
+        )
         return FlutterEngine(app).also { created ->
             engine = created
             channel = MethodChannel(created.dartExecutor.binaryMessenger, CHANNEL)
@@ -64,7 +81,7 @@ internal object ShareEngine {
         } else {
             return
         }
-        updateConfirmationNotification()
+        updateConfirmationPresentation()
     }
 
     fun beginSharedImport() {
@@ -87,11 +104,25 @@ internal object ShareEngine {
     private fun sharedImportResult(paths: List<String>, failedCount: Int) =
         mapOf("paths" to paths, "failedCount" to failedCount, "importing" to (activeShareImports > 0))
 
-    fun setCoreEnabled(enabled: Boolean) {
-        if (coreEnabled == enabled) return
+    fun setCoreEnabled(enabled: Boolean, forceReport: Boolean = false) {
+        if (coreEnabled == enabled && !forceReport) return
         coreEnabled = enabled
+        if (!enabled) {
+            pendingConfirmation = null
+            answeredConfirmationId = null
+            if (::confirmationOverlay.isInitialized && ::platform.isInitialized) {
+                updateConfirmationPresentation()
+            }
+        }
         requestId++
         if (coreReady) notifyCore()
+    }
+
+    fun checkRunning(id: Int, running: Boolean) {
+        if (coreReady && coreEnabled && requestId == id &&
+            (!running || !ShareForegroundService.isServiceRunning)) {
+            setCoreEnabled(true, forceReport = true)
+        }
     }
 
     private fun notifyCore() {
@@ -109,6 +140,11 @@ internal object ShareEngine {
                 val enabled = call.argument<Boolean>("enabled") == true
                 result.success(if (enabled) ShareForegroundService.requestStart(platform)
                     else ShareForegroundService.requestStop(platform))
+            }
+            "transferSettled" -> {
+                ShareForegroundService.afterTransfer(platform, call.argument<Int>("id") ?: -1,
+                    call.argument<Boolean>("running") == true)
+                result.success(null)
             }
             "reportShareService" -> {
                 if (call.argument<Int>("id") == requestId) {
@@ -129,11 +165,21 @@ internal object ShareEngine {
             }
             "updatePendingConfirmation" -> {
                 val title = call.argument<String>("title")
-                pendingConfirmation = title?.let {
+                val id = call.argument<Number>("id")?.toLong()
+                pendingConfirmation = if (title != null && id != null) {
                     val remainingMs = (call.argument<Int>("remainingSecs") ?: 0) * 1000L
-                    Confirmation(it, call.argument<String>("body").orEmpty(), SystemClock.elapsedRealtime() + remainingMs)
-                }
-                updateConfirmationNotification()
+                    Confirmation(
+                        id = id,
+                        title = title,
+                        peerIp = call.argument<String>("peerIp").orEmpty(),
+                        info = call.argument<String>("info").orEmpty(),
+                        size = call.argument<String>("size").orEmpty(),
+                        body = call.argument<String>("body").orEmpty(),
+                        deadline = SystemClock.elapsedRealtime() + remainingMs
+                    )
+                } else null
+                if (pendingConfirmation?.id != answeredConfirmationId) answeredConfirmationId = null
+                updateConfirmationPresentation()
                 result.success(null)
             }
             else -> if (!platform.handleMethod(call, result)) {
@@ -143,13 +189,41 @@ internal object ShareEngine {
         }
     }
 
-    private fun updateConfirmationNotification() {
+    private fun respondToConfirmation(id: Long, accept: Boolean) {
+        val pending = pendingConfirmation ?: return
+        if (pending.id != id || answeredConfirmationId == id ||
+            pending.deadline <= SystemClock.elapsedRealtime()
+        ) return
+        answeredConfirmationId = id
+        confirmationOverlay.dismiss()
+        channel.invokeMethod("onConfirmationResponse", mapOf("id" to id, "accept" to accept))
+    }
+
+    private fun updateConfirmationPresentation() {
         val pending = pendingConfirmation
         val remaining = pending?.deadline?.minus(SystemClock.elapsedRealtime()) ?: 0
-        if (pending != null && remaining > 0 && visibleActivity == null) {
-            platform.showConfirmation(pending.title, pending.body, remaining)
-        } else {
+        if (pending == null || remaining <= 0 || visibleActivity != null || !coreEnabled) {
+            confirmationOverlay.dismiss()
             platform.clearConfirmation()
+            return
+        }
+
+        val overlayState = ReceivePanelState(
+            id = pending.id,
+            phase = "confirm",
+            title = pending.title,
+            subtitle = pending.peerIp,
+            info = pending.info,
+            size = pending.size,
+            progress = null,
+            deadline = pending.deadline,
+            folderUri = null
+        )
+        if (Settings.canDrawOverlays(platform) && confirmationOverlay.show(overlayState)) {
+            platform.clearConfirmation()
+        } else {
+            confirmationOverlay.dismiss()
+            platform.showConfirmation(pending.title, pending.body, remaining)
         }
     }
 

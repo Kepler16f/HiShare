@@ -1,10 +1,12 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
 import '../core/app_controller.dart';
 import '../core/models.dart';
 import 'liquid_glass.dart';
 
-class HistoryPage extends StatelessWidget {
+class HistoryPage extends StatefulWidget {
   final AppController controller;
   final bool useTwoColumn;
   final bool hasBottomBar;
@@ -19,6 +21,26 @@ class HistoryPage extends StatelessWidget {
     this.hingeGap = 16,
     this.compact = false,
   });
+
+  @override
+  State<HistoryPage> createState() => _HistoryState();
+}
+
+class _HistoryState extends State<HistoryPage> {
+  AppController get controller => widget.controller;
+  String filter = '全部';
+  HistoryRecord? selected;
+  final checked = <String>{};
+  void toggle(List<HistoryRecord> group) {
+    final ids = group.map((r) => r.rowId).where((id) => id.isNotEmpty);
+    setState(() {
+      if (ids.every(checked.contains)) {
+        checked.removeAll(ids);
+      } else {
+        checked.addAll(ids);
+      }
+    });
+  }
 
   String _resolvePeerName(String rawPeer) {
     final trimmed = rawPeer.trim();
@@ -56,106 +78,6 @@ class HistoryPage extends StatelessWidget {
     if (ok == true) controller.clearHistory();
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final recent = controller.recentSaved;
-    final items = controller.history;
-
-    final bottomPad = hasBottomBar ? 104.0 : (compact ? 12.0 : 24.0);
-
-    // 横屏双栏且没有“本次已接收”时：记录列表拆成两列，避免大片空白
-    if (useTwoColumn && recent.isEmpty && items.length > 1) {
-      final left = <HistoryRecord>[];
-      final right = <HistoryRecord>[];
-      for (var i = 0; i < items.length; i++) {
-        (i.isEven ? left : right).add(items[i]);
-      }
-      return RefreshIndicator(
-        onRefresh: () async => controller.refreshHistory(),
-        child: ListView(
-          padding: EdgeInsets.fromLTRB(
-            hasBottomBar ? 20 : 8,
-            compact ? 2 : 8,
-            20,
-            bottomPad,
-          ),
-          children: [
-            ..._buildLogsHeader(context, items),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: Column(
-                    children: [for (final rec in left) _historyItem(rec)],
-                  ),
-                ),
-                SizedBox(width: hingeGap),
-                Expanded(
-                  child: Column(
-                    children: [for (final rec in right) _historyItem(rec)],
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ),
-      );
-    }
-
-    if (useTwoColumn && recent.isNotEmpty) {
-      return Padding(
-        padding: EdgeInsets.fromLTRB(
-          hasBottomBar ? 20 : 8,
-          compact ? 2 : 8,
-          20,
-          0,
-        ),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Expanded(
-              flex: 4,
-              child: ListView(
-                padding: EdgeInsets.only(bottom: bottomPad),
-                children: _buildRecentSection(context, recent),
-              ),
-            ),
-            SizedBox(width: hingeGap),
-            Expanded(
-              flex: 6,
-              child: RefreshIndicator(
-                onRefresh: () async => controller.refreshHistory(),
-                child: ListView(
-                  padding: EdgeInsets.only(bottom: bottomPad),
-                  children: _buildLogsSection(context, items),
-                ),
-              ),
-            ),
-          ],
-        ),
-      );
-    }
-
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 680),
-        child: RefreshIndicator(
-          onRefresh: () async => controller.refreshHistory(),
-          child: ListView(
-            padding: EdgeInsets.fromLTRB(20, 8, 20, bottomPad),
-            children: [
-              if (recent.isNotEmpty) ...[
-                ..._buildRecentSection(context, recent),
-                const SizedBox(height: 14),
-              ],
-              ..._buildLogsSection(context, items),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
   List<Widget> _buildRecentSection(
     BuildContext context,
     List<RecentSavedFile> recent,
@@ -166,10 +88,12 @@ class HistoryPage extends StatelessWidget {
         children: [
           Icon(Icons.folder_open_rounded, size: 18, color: cs.primary),
           const SizedBox(width: 8),
-          Text(
-            '本次已接收文件（点击打开）',
-            style: Theme.of(context).textTheme.titleMedium
-                ?.copyWith(fontWeight: FontWeight.w700),
+          Flexible(
+            child: Text(
+              '本次已接收文件',
+              style: Theme.of(context).textTheme.titleMedium
+                  ?.copyWith(fontWeight: FontWeight.w700),
+            ),
           ),
         ],
       ),
@@ -193,14 +117,18 @@ class HistoryPage extends StatelessWidget {
               style: const TextStyle(fontWeight: FontWeight.w600),
             ),
             subtitle: Text(
-              f.exportedLabel == null
-                  ? '未导出到接收目录'
-                  : '已保存到 ${f.exportedLabel}',
+              f.exportedLabel == null ? '未导出到接收目录' : '已保存到 ${f.exportedLabel}',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(fontSize: 12),
             ),
-            trailing: const Icon(Icons.open_in_new_rounded, size: 18),
+            trailing: f.exportedLabel == null && Platform.isAndroid
+                ? IconButton(
+                    tooltip: '重新导出',
+                    icon: const Icon(Icons.save_alt),
+                    onPressed: () => controller.reExport(f),
+                  )
+                : const Icon(Icons.open_in_new_rounded, size: 18),
             onTap: () => controller.openSavedFile(f.localPath),
           ),
         ),
@@ -209,161 +137,271 @@ class HistoryPage extends StatelessWidget {
     ];
   }
 
-  Widget _historyItem(HistoryRecord rec) => Padding(
-    padding: const EdgeInsets.only(bottom: 10),
-    child: FadeSlideIn(
-      child: _HistoryCard(rec: rec, deviceName: _resolvePeerName(rec.peer)),
+  String day(String time) {
+    final date = DateTime.tryParse(time);
+    if (date == null) return time;
+    final today = DateUtils.dateOnly(DateTime.now());
+    if (DateUtils.isSameDay(date, today)) return '今天';
+    if (DateUtils.isSameDay(date, DateUtils.addDaysToDate(today, -1))) {
+      return '昨天';
+    }
+    return time.split(' ').first;
+  }
+
+  Widget details(HistoryRecord r) => LiquidGlassCard(
+    padding: const EdgeInsets.all(18),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          '${r.direction} · ${_resolvePeerName(r.peer)}',
+          style: Theme.of(context).textTheme.titleMedium,
+        ),
+        const Divider(),
+        SelectableText(r.files),
+        const SizedBox(height: 14),
+        Text('${r.count} 个 · ${r.size} · ${r.speed}'),
+        Text('${r.time} · ${r.elapsed}'),
+        if (r.note.isNotEmpty) SelectableText(r.note),
+      ],
     ),
   );
 
-  List<Widget> _buildLogsHeader(
-    BuildContext context,
-    List<HistoryRecord> items,
-  ) {
+  Widget item(HistoryRecord r, List<HistoryRecord> group) {
+    final count = group.length;
     final cs = Theme.of(context).colorScheme;
-    return [
-      Row(
-        children: [
-          Icon(Icons.history_rounded, size: 18, color: cs.primary),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              '全部传输记录 (${items.length})',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
+    final ext = r.files.split('.').last.toLowerCase();
+    final (icon, color) = switch (ext) {
+      'png' || 'jpg' || 'jpeg' || 'webp' => (Icons.image_outlined, Colors.teal),
+      'pdf' => (Icons.picture_as_pdf, Colors.red),
+      'apk' => (Icons.android, Colors.green),
+      'mp4' || 'mov' => (Icons.movie_outlined, Colors.deepPurple),
+      'zip' || 'rar' => (Icons.folder_zip_outlined, Colors.orange),
+      _ => (Icons.description_outlined, cs.primary),
+    };
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: LiquidGlassCard(
+        borderRadius: 18,
+        tint: selected == r && widget.useTwoColumn ? cs.primaryContainer : null,
+        child: ListTile(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+          leading: CircleAvatar(
+            backgroundColor: color.withValues(alpha: 0.13),
+            child: Icon(icon, color: color),
           ),
-          if (items.isNotEmpty)
-            TextButton(
-              onPressed: () => _confirmClear(context),
-              child: const Text('清空'),
-            ),
-        ],
-      ),
-      const SizedBox(height: 8),
-    ];
-  }
-
-  List<Widget> _buildLogsSection(
-    BuildContext context,
-    List<HistoryRecord> items,
-  ) {
-    final cs = Theme.of(context).colorScheme;
-    return [
-      ..._buildLogsHeader(context, items),
-      if (items.isEmpty)
-        LiquidGlassCard(
-          borderRadius: 22,
-          padding: const EdgeInsets.symmetric(vertical: 48, horizontal: 20),
-          child: Column(
-            children: [
-              Icon(Icons.inbox_outlined, size: 42, color: cs.outline),
-              const SizedBox(height: 10),
-              Text(
-                '还没有传输记录',
-                style: Theme.of(context).textTheme.titleSmall
-                    ?.copyWith(color: cs.onSurfaceVariant),
-              ),
-            ],
+          title: Text(
+            r.files,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontWeight: FontWeight.w600),
           ),
-        )
-      else
-        for (final rec in items) _historyItem(rec),
-    ];
-  }
-}
-
-class _HistoryCard extends StatelessWidget {
-  final HistoryRecord rec;
-  final String deviceName;
-
-  const _HistoryCard({required this.rec, required this.deviceName});
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final badgeColor = rec.isOk ? Colors.green.shade600 : cs.error;
-
-    return LiquidGlassCard(
-      borderRadius: 18,
-      padding: const EdgeInsets.all(14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(
-                rec.isSend
-                    ? Icons.north_east_rounded
-                    : Icons.south_west_rounded,
-                size: 18,
-                color: rec.isSend ? cs.primary : cs.tertiary,
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  '${rec.direction} · $deviceName',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w700,
-                    fontSize: 14.5,
-                  ),
-                ),
-              ),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                decoration: BoxDecoration(
-                  color: badgeColor.withValues(alpha: 0.14),
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Text(
-                  rec.status,
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                    color: badgeColor,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          Text(
-            rec.files,
+          subtitle: Text(
+            '${r.isSend ? "↗" : "↙"} ${_resolvePeerName(r.peer)}\n${r.isOk ? "${r.size} · ${r.speed}" : "失败 · 点按查看原因"}${count > 1 ? " ×$count" : ""}',
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 13, color: cs.onSurface),
           ),
-          const SizedBox(height: 6),
-          Wrap(
-            spacing: 10,
-            runSpacing: 4,
+          trailing: Column(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              _metaChip(cs, rec.count),
-              _metaChip(cs, rec.size),
-              _metaChip(cs, rec.speed),
-              _metaChip(cs, rec.time),
+              Icon(
+                r.isOk ? Icons.check_circle_outline : Icons.error_outline,
+                color: r.isOk ? Colors.green : cs.error,
+                size: 19,
+              ),
+              Text(
+                r.time.length >= 16 ? r.time.substring(11, 16) : '',
+                style: Theme.of(context).textTheme.labelSmall,
+              ),
             ],
           ),
-          if (rec.note.trim().isNotEmpty) ...[
-            const SizedBox(height: 6),
-            Text(
-              rec.note,
-              style: TextStyle(
-                fontSize: 12,
-                color: rec.isOk ? cs.onSurfaceVariant : cs.error,
-              ),
-            ),
-          ],
-        ],
+          selected: checked.contains(r.rowId),
+          onLongPress: () => toggle(group),
+          onTap: () {
+            if (checked.isNotEmpty) {
+              toggle(group);
+              return;
+            }
+            if (widget.useTwoColumn) {
+              setState(() => selected = r);
+              return;
+            }
+            showModalBottomSheet<void>(
+              context: context,
+              showDragHandle: true,
+              builder: (_) =>
+                  SafeArea(child: SingleChildScrollView(child: details(r))),
+            );
+          },
+        ),
       ),
     );
   }
 
-  Widget _metaChip(ColorScheme cs, String text) {
-    return Text(
-      text,
-      style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+  @override
+  Widget build(BuildContext context) {
+    final entries = <Widget>[];
+    final rows = controller.history
+        .where(
+          (r) =>
+              filter == '全部' ||
+              filter == r.direction ||
+              (filter == '失败' && !r.isOk),
+        )
+        .toList();
+    String last = '';
+    for (int i = 0; i < rows.length; i++) {
+      final r = rows[i], label = day(r.time);
+      if (last != label) {
+        entries.add(
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10),
+            child: Text(label, style: Theme.of(context).textTheme.titleSmall),
+          ),
+        );
+        last = label;
+      }
+      int count = 1;
+      while (!r.isOk && i + 1 < rows.length) {
+        final n = rows[i + 1];
+        if (n.isOk ||
+            n.files != r.files ||
+            n.peer != r.peer ||
+            n.direction != r.direction ||
+            n.note != r.note ||
+            day(n.time) != label) {
+          break;
+        }
+        count++;
+        i++;
+      }
+      entries.add(item(r, rows.sublist(i - count + 1, i + 1)));
+    }
+    final recent = filter == '全部' || filter == '接收'
+        ? controller.recentSaved
+        : <RecentSavedFile>[];
+    final focus = rows.contains(selected) ? selected : rows.firstOrNull;
+    final list = RefreshIndicator(
+      onRefresh: () async => controller.refreshHistory(),
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: EdgeInsets.only(bottom: widget.hasBottomBar ? 104 : 24),
+        children: [
+          if (checked.isNotEmpty)
+            Row(
+              children: [
+                IconButton(
+                  tooltip: '取消选择',
+                  onPressed: () => setState(checked.clear),
+                  icon: const Icon(Icons.close),
+                ),
+                Expanded(child: Text('已选 ${checked.length} 条')),
+                TextButton(
+                  onPressed: () async {
+                    final ok = await showDialog<bool>(
+                      context: context,
+                      builder: (ctx) => AlertDialog(
+                        title: Text('删除 ${checked.length} 条记录？'),
+                        content: const Text('只删除传输日志，保留已保存的文件。'),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(ctx),
+                            child: const Text('取消'),
+                          ),
+                          FilledButton(
+                            onPressed: () => Navigator.pop(ctx, true),
+                            child: const Text('删除'),
+                          ),
+                        ],
+                      ),
+                    );
+                    if (ok == true && mounted) {
+                      controller.deleteHistory(checked);
+                      setState(checked.clear);
+                    }
+                  },
+                  child: const Text('删除'),
+                ),
+              ],
+            )
+          else
+            Row(
+              children: [
+                Expanded(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        for (final name in ['全部', '发送', '接收', '失败'])
+                          Padding(
+                            padding: const EdgeInsets.only(right: 5),
+                            child: ChoiceChip(
+                              label: Text(name),
+                              showCheckmark: false,
+                              selected: filter == name,
+                              onSelected: (_) => setState(() {
+                                filter = name;
+                                selected = null;
+                              }),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: '清空传输记录',
+                  onPressed: () => _confirmClear(context),
+                  icon: const Icon(Icons.delete_outline),
+                ),
+              ],
+            ),
+          if (filter == '失败' || filter == '全部' || filter == '发送')
+            for (final job in controller.failedSends)
+              ListTile(
+                title: Text(
+                  job.paths.first.split('/').last,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: Text('待重试 · ${job.host}'),
+                trailing: TextButton(
+                  onPressed: () => controller.retry(job),
+                  child: const Text('重试'),
+                ),
+              ),
+          if (!widget.useTwoColumn && recent.isNotEmpty)
+            ..._buildRecentSection(context, recent),
+          if (entries.isEmpty)
+            const Padding(
+              padding: EdgeInsets.all(32),
+              child: Center(child: Text('暂无匹配的记录')),
+            ),
+          ...entries,
+        ],
+      ),
+    );
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: widget.useTwoColumn
+          ? Row(
+              children: [
+                Expanded(child: list),
+                SizedBox(width: widget.hingeGap),
+                Expanded(
+                  child: ListView(
+                    children: [
+                      if (focus != null) details(focus),
+                      const SizedBox(height: 16),
+                      if (recent.isNotEmpty)
+                        ..._buildRecentSection(context, recent),
+                    ],
+                  ),
+                ),
+              ],
+            )
+          : list,
     );
   }
 }

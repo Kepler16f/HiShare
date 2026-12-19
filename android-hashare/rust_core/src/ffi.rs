@@ -544,6 +544,20 @@ fn probe_stream(stream: &TcpStream, sink: &mut Vec<u8>) -> ProbeState {
     state
 }
 
+static TRUSTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static LOCAL_KEY: Mutex<String> = Mutex::new(String::new());
+
+#[no_mangle]
+pub unsafe extern "C" fn hashare_set_trusted(raw: *const c_char) -> i32 {
+    let Some(json) = cstr_to_string(raw) else { return -1 };
+    let Ok(keys) = serde_json::from_str::<Vec<String>>(&json) else {return -1};
+    if keys.iter().any(|k| k.len() != 64 || !k.bytes().all(|c| c.is_ascii_hexdigit())) {
+        return -1;
+    }
+    *TRUSTED.lock().unwrap_or_else(|e| e.into_inner()) = keys;
+    0
+}
+
 fn ask_confirm(
     peer_ip: &str,
     file_count: u32,
@@ -608,6 +622,33 @@ fn ask_confirm(
     (accepted, drained)
 }
 
+// Owned by the discovery worker, independent of the window lifecycle.
+#[cfg(any(windows, target_os = "linux"))]
+static SAVED_HOSTS: Mutex<Vec<Ipv4Addr>> = Mutex::new(Vec::new());
+
+#[cfg(any(windows, target_os = "linux"))]
+#[no_mangle]
+pub unsafe extern "C" fn hashare_set_saved_hosts(raw: *const c_char) -> i32 {
+    let Some(raw) = cstr_to_string(raw) else { return -1 };
+    let Ok(hosts) = serde_json::from_str::<Vec<String>>(&raw) else { return -2 };
+    let addresses = hosts.iter().filter_map(|h| h.parse::<Ipv4Addr>().ok())
+        .filter(|ip| crate::net::is_private_lan(*ip)).collect();
+    *SAVED_HOSTS.lock().unwrap_or_else(|e| e.into_inner()) = addresses;
+    0
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn refresh_targets(targets: &mut Vec<Ipv4Addr>, lans: &[crate::net::Nic], hosts: &[Ipv4Addr]) {
+    for &ip in hosts {
+        if !targets.contains(&ip)
+            && !lans.iter().any(|n| n.ip == ip || n.broadcast == ip || n.network() == u32::from(ip))
+            && lans.iter().any(|n| n.contains(ip) || crate::net::same_campus_class(n.ip, ip))
+        {
+            targets.push(ip);
+        }
+    }
+}
+
 fn spawn_advertiser(identity: String, socket: discovery::DiscoverySocket) -> std::io::Result<()> {
     engine().discovery_alive.store(true, Ordering::SeqCst);
     std::thread::Builder::new()
@@ -655,6 +696,8 @@ fn spawn_advertiser(identity: String, socket: discovery::DiscoverySocket) -> std
                 std::collections::HashMap::new();
             let mut seen_hosts: Vec<String> = Vec::new();
             let mut last_query = long_ago(60);
+            #[cfg(any(windows, target_os = "linux"))]
+            let mut last_direct = long_ago(10);
             let mut last_cross_keepalive = long_ago(10);
             let mut fast_followup_at: Option<Instant> = None;
 
@@ -793,14 +836,34 @@ fn spawn_advertiser(identity: String, socket: discovery::DiscoverySocket) -> std
                                 socket = replacement;
                             }
                         }
-                        if lans != refreshed || force {
-                            socket.refresh_multicast(&lans, &refreshed);
-                        }
+                    }
+                    let network_changed = lans != refreshed;
+                    if network_changed || force {
+                        socket.refresh_multicast(&lans, &refreshed);
                     }
                     lans = refreshed;
                     let campus = crate::net::campus_mode();
                     // Always probe explicitly saved probe IPs regardless of campus toggle
                     let probe_targets = eng.probe_ips_snapshot();
+
+                    #[cfg(any(windows, target_os = "linux"))]
+                    let probe_targets = {
+                        let mut targets = probe_targets;
+                        // Refresh before the shortest peer expiry (18s), without a subnet sweep.
+                        if network_changed || force || last_direct.elapsed() >= Duration::from_secs(8) {
+                            last_direct = Instant::now();
+                            let saved = SAVED_HOSTS.lock().unwrap_or_else(|e| e.into_inner());
+                            refresh_targets(&mut targets, &lans, &saved);
+                            drop(saved);
+                            let recent: Vec<_> = crate::peers::snapshot().into_iter()
+                                .filter(|p| p.accepts && p.seen.elapsed() < Duration::from_secs(60))
+                                .filter_map(|p| p.host.parse::<Ipv4Addr>().ok())
+                                .filter(|ip| crate::net::is_private_lan(*ip) && lans.iter().any(|n| n.contains(*ip)))
+                                .collect();
+                            refresh_targets(&mut targets, &lans, &recent);
+                        }
+                        targets
+                    };
 
                     // 1. Send LAN broadcasts + HarmonyOS CoAP broadcast query IMMEDIATELY first
                     // so same-subnet devices respond in <20ms without waiting behind any unicast sweep!
@@ -1017,13 +1080,15 @@ fn serve_one(
         Err(_) => return,
     };
 
-    let (accepted, drained) = ask_confirm(
+    // The encrypted offer has already proved possession of the peer private key.
+    let trusted = TRUSTED.lock().map(|v| v.contains(&session.peer_fingerprint)).unwrap_or(false);
+    let (accepted, drained) = if trusted { (true, Vec::new()) } else { ask_confirm(
         &session.peer,
         session.file_count,
         session.folders,
         session.total_bytes,
         channel.try_clone_stream().ok(),
-    );
+    ) };
     session.accepted = accepted;
     crate::receive::record_drained(channel, &session, drained);
 
@@ -1137,6 +1202,7 @@ pub unsafe extern "C" fn hashare_init(
 
     if let Ok(private) = transmit::load_or_create_identity(None) {
         if let Ok(der) = crate::crypto::public_der(&private) {
+            if let Ok(mut key) = LOCAL_KEY.lock() { *key = crate::pairing_fingerprint(&der); }
             if let Ok(id) = crate::identity_v2(&der) {
                 if let Ok(mut slot) = eng.identity_short.lock() {
                     *slot = id;
@@ -1866,7 +1932,8 @@ pub unsafe extern "C" fn hashare_send_files(
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return -3;
     };
-    let Some(arr) = val.as_array() else {
+    let pin = val.get("pin").and_then(|p| p.as_str()).map(String::from);
+    let Some(arr) = val.get("paths").unwrap_or(&val).as_array() else {
         return -4;
     };
     let paths: Vec<PathBuf> = arr
@@ -1874,7 +1941,7 @@ pub unsafe extern "C" fn hashare_send_files(
         .filter_map(|v| v.as_str().map(PathBuf::from))
         .filter(|p| p.exists())
         .collect();
-    if paths.is_empty() {
+    if paths.is_empty() || paths.len() != arr.len() {
         return -5;
     }
 
@@ -1898,24 +1965,9 @@ pub unsafe extern "C" fn hashare_send_files(
                 crate::peers::name_for_host(&host_str).unwrap_or_else(|| host_str.clone());
             crate::progress::set_target(&target_name);
             let log = |_line: &str| {};
-            let mut result =
-                crate::outbound::transmit(&host_str, initial_port, &paths, &display_name, &log);
-            // If peer's dynamic port changed while picking files, retry once with latest discovered port
-            if let Err(ref e) = result {
-                if e.kind() == crate::ErrorKind::Network {
-                    if let Some(fresh_port) = crate::peers::port_for_host(&host_str) {
-                        if fresh_port != initial_port {
-                            result = crate::outbound::transmit(
-                                &host_str,
-                                fresh_port,
-                                &paths,
-                                &display_name,
-                                &log,
-                            );
-                        }
-                    }
-                }
-            }
+            let result = crate::outbound::transmit(
+                &host_str, initial_port, &paths, &display_name, &log, pin.as_deref(),
+            );
             match result {
                 Ok(report) => {
                     eng.push_event(serde_json::json!({
@@ -2083,6 +2135,7 @@ pub extern "C" fn hashare_poll_state() -> *mut c_char {
         "deep_scan_total": eng.deep_scan_total.load(Ordering::SeqCst),
         "local_ips": local_ips,
         "identity_short": identity_short,
+        "pairing_key": LOCAL_KEY.lock().map(|v| v.clone()).unwrap_or_default(),
         "peers": peers,
         "pending_confirm": pending_confirm,
         "pending_p2p": pending_p2p,
@@ -2102,7 +2155,8 @@ pub extern "C" fn hashare_get_history() -> *mut c_char {
         .lines()
         .skip(1)
         .filter(|l| !l.trim().is_empty())
-        .map(|line| {
+        .enumerate()
+        .map(|(index,line)| {
             let parts: Vec<&str> = line.split('\t').collect();
             let get = |i: usize| parts.get(i).copied().unwrap_or("").to_string();
             let raw_peer = get(2);
@@ -2114,6 +2168,7 @@ pub extern "C" fn hashare_get_history() -> *mut c_char {
                 .filter(|n| !n.trim().is_empty())
                 .unwrap_or_else(|| clean_host.to_string());
             serde_json::json!({
+                "rowId": history_id(index,line),
                 "time": get(0),
                 "direction": get(1),
                 "peer": display_peer,
@@ -2133,7 +2188,56 @@ pub extern "C" fn hashare_get_history() -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn hashare_clear_history() -> i32 {
+    let _guard = crate::history::WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = crate::history::log_file();
     let _ = std::fs::remove_file(&path);
     0
+}
+
+fn history_id(index: usize, line: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{index}:{:x}", Sha256::digest(line.as_bytes()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hashare_delete_history(raw: *const c_char) -> i32 {
+    let Some(json) = cstr_to_string(raw) else { return -1 };
+    let Ok(mut ids) = serde_json::from_str::<std::collections::HashSet<String>>(&json) else { return -1 };
+    let _guard = crate::history::WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = crate::history::log_file();
+    let Ok(text) = std::fs::read_to_string(&path) else { return -2 };
+    let mut lines = text.lines();
+    let Some(header) = lines.next() else { return -2 };
+    let mut kept = format!("{header}\n");
+    for (index,line) in lines.filter(|l| !l.trim().is_empty()).enumerate() {
+        if !ids.remove(&history_id(index,line)) {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    if !ids.is_empty() { return -3; }
+    let temp = path.with_extension("log.new");
+    match std::fs::write(&temp, kept).and_then(|_| std::fs::rename(&temp,&path)) {
+        Ok(()) => 0,
+        Err(_) => { let _ = std::fs::remove_file(temp); -4 }
+    }
+}
+
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+#[test]
+fn desktop_keepalive_excludes_self_duplicates_and_unrelated_networks() {
+    let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+    let nic = crate::net::Nic {
+        ip: ip("10.194.1.2"),
+        mask: ip("255.255.255.0"),
+        broadcast: ip("10.194.1.255"),
+    };
+    let mut targets = vec![ip("10.194.1.3")];
+    let hosts = ["10.194.1.2", "10.194.1.3", "10.194.1.4", "10.194.1.4",
+        "10.195.1.5", "10.194.1.255", "10.194.1.0", "192.168.0.1"].map(ip);
+    refresh_targets(&mut targets, &[], &hosts);
+    assert_eq!(targets.len(), 1);
+    refresh_targets(&mut targets, &[nic], &hosts);
+    assert_eq!(targets, [ip("10.194.1.3"), ip("10.194.1.4"), ip("10.195.1.5")]);
 }

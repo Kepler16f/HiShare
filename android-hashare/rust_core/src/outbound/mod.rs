@@ -6,13 +6,13 @@ use std::time::{Duration, Instant};
 
 use rand::RngCore;
 
-use crate::{Error, ErrorKind, Result};
+use crate::{Error, Result};
 
 pub const DEVICE_TYPE_ID: u32 = 12;
 
 const MAX_RETRY: u32 = 2;
 const RETRY_BACKOFF: Duration = Duration::from_secs(2);
-const FAST_FAIL: Duration = Duration::from_secs(3);
+
 
 pub(crate) fn debug_io() -> bool {
     crate::env::present("HISHARE_DEBUG")
@@ -250,6 +250,7 @@ pub fn transmit(
     paths: &[PathBuf],
     display_name: &str,
     log: &dyn Fn(&str),
+    pin: Option<&str>,
 ) -> Result<Report> {
     let started = Instant::now();
 
@@ -269,25 +270,45 @@ pub fn transmit(
 
     let outcome = {
         let mut attempt = 0u32;
+        let known = crate::peers::snapshot().into_iter()
+            .find(|p| p.host == peer_ip && !p.id.is_empty()).map(|p| p.id);
         loop {
-            let started_at = Instant::now();
-            let result =
-                send_once(peer_ip, peer_port, paths, display_name, log, &progress, cancel.flag());
-            let fast_fail = started_at.elapsed() < FAST_FAIL;
+            if cancel.flag().load(Ordering::Relaxed) {
+                break Err(Error::Cancelled("已取消发送".into()));
+            }
+            let mut offered = false;
+            let refreshed = if attempt > 0 {
+                crate::peers::snapshot().into_iter().find(|p| {
+                    p.port > 0 && p.accepts && p.seen.elapsed() < Duration::from_secs(10) &&
+                    match &known {
+                        Some(id) => *id == p.id && (pin.is_some() || p.host == peer_ip),
+                        None => p.host == peer_ip,
+                    }
+                })
+            } else { None };
+            let (host,port) = refreshed.as_ref().map(|p| (p.host.as_str(),p.port))
+                .unwrap_or((peer_ip,peer_port));
+            let result = send_once(host, port, paths, display_name, log,
+                &progress, cancel.flag(), pin, &mut offered);
             match result {
                 Err(e)
                     if e.retryable()
                         && attempt < MAX_RETRY
                         && progress.load(Ordering::Relaxed) == 0
-                        && (e.kind() != ErrorKind::Network || fast_fail) =>
+                        && !offered =>
                 {
                     attempt += 1;
+                    crate::ffi::hashare_trigger_scan();
                     let wait = RETRY_BACKOFF * attempt;
                     log(&format!(
                         "{e}；{} 秒后自动重试 {attempt}/{MAX_RETRY}",
                         wait.as_secs()
                     ));
-                    std::thread::sleep(wait);
+                    crate::progress::preparing(&format!("正在重连 {attempt}/{MAX_RETRY}"));
+                    for _ in 0..wait.as_millis().div_ceil(100) {
+                        if cancel.flag().load(Ordering::Relaxed) { break; }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                     progress.store(0, Ordering::Relaxed);
                 }
                 other => break other,

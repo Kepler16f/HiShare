@@ -30,6 +30,7 @@ pub(super) fn do_handshake(
     peer_ip: &str,
     peer_port: u16,
     log: &dyn Fn(&str),
+    pin: Option<&str>,
 ) -> Result<Handshake> {
     let private = load_or_create_identity(None)?;
     let public_der = crypto::public_der(&private).map_err(Error::Crypto)?;
@@ -158,6 +159,12 @@ pub(super) fn do_handshake(
         }
         break wire_frame;
     };
+    if let Some(expected) = pin {
+        let actual = crate::pairing_fingerprint(&auth::extract_peer_public(&peer_public_response)?);
+        if actual != expected {
+            return Err(Error::Rejected("设备公钥已更改，请重新扫码核对".into()));
+        }
+    }
     let challenge = auth::auth_challenge_payload(
         &mut channel,
         &device_hash,
@@ -235,6 +242,8 @@ pub(super) fn send_once(
     log: &dyn Fn(&str),
     progress: &Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
+    pin: Option<&str>,
+    offered: &mut bool,
 ) -> Result<Report> {
     let Collected { files, skipped, top_dirs, empty_dirs } = collect(paths)?;
     if skipped > 0 {
@@ -267,7 +276,7 @@ pub(super) fn send_once(
         ov::set_outgoing(true);
         ov::preparing(files.first().map(|f| f.name.as_str()).unwrap_or("正在准备"));
 
-        do_handshake(peer_ip, peer_port, log)?
+        do_handshake(peer_ip, peer_port, log, pin)?
     };
     let socket_local = channel.local_ip();
     let data_local = socket_local.as_deref().unwrap_or(&local);
@@ -283,6 +292,10 @@ pub(super) fn send_once(
         String::new()
     };
 
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled("已取消发送".into()));
+    }
+    *offered = true;
     let offer = build_offer(&names, total, display_name, None, peer.is_apple(), top_dirs)?;
     channel.transmit(&transfer::seal_encrypted_frame(&device_hash, &key, &offer, 5)?)?;
     let scope_text = if top_dirs > 0 {

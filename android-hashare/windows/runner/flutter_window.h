@@ -51,7 +51,6 @@ class FlutterWindow : public Win32Window {
   UINT taskbar_created_message_ = 0;
   bool has_normal_bounds_ = false;
   bool is_maximized_ = false;
-  bool in_move_size_loop_ = false;
   RECT normal_bounds_{};
   NOTIFYICONDATAW tray_data_{};
   std::wstring recv_dir_path_;

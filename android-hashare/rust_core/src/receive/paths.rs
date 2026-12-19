@@ -216,6 +216,26 @@ pub(super) fn unique_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{stem}-{stamp}{ext}"))
 }
 
+static CLASSIFY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[no_mangle]
+pub extern "C" fn hashare_classify(on: i32) -> i32 {
+    CLASSIFY.store(on != 0, std::sync::atomic::Ordering::Release);
+    0
+}
+
+fn category(name: &str) -> &'static str {
+    match name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).as_deref() {
+        Some("jpg"|"jpeg"|"png"|"heic"|"webp"|"gif"|"bmp"|"avif") => "图片",
+        Some("mp4"|"mkv"|"mov"|"avi"|"webm"|"m4v") => "视频",
+        Some("mp3"|"wav"|"flac"|"ogg"|"m4a"|"aac") => "音频",
+        Some("pdf"|"txt"|"doc"|"docx"|"ppt"|"pptx"|"xls"|"xlsx"|"md"|"csv") => "文档",
+        Some("apk"|"exe"|"msi"|"deb"|"rpm"|"dmg") => "安装包",
+        Some("zip"|"7z"|"tar"|"gz"|"rar"|"xz") => "压缩包",
+        _ => "其他",
+    }
+}
+
 pub(super) fn create_part_atomic(
     dest: &Path,
     rel: &str,
@@ -225,6 +245,12 @@ pub(super) fn create_part_atomic(
     let (parent, name) = match segs.split_last() {
         Some((last, rest)) => {
             let mut p = dest.to_path_buf();
+            if rest.is_empty() && CLASSIFY.load(std::sync::atomic::Ordering::Acquire) {
+                p.push(category(last));
+                if p.is_symlink() {
+                    return Err(std::io::Error::other("拒绝写入链接目录"));
+                }
+            }
             for s in rest {
                 p.push(s);
             }

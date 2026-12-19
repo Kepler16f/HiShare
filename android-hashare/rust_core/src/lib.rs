@@ -299,6 +299,11 @@ pub fn derive_key_fingerprint(public_der: &[u8]) -> Result<[u8; 32]> {
     Ok(hmac_sha256(&public_der[..16], public_der))
 }
 
+pub fn pairing_fingerprint(der: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex_lower(&Sha256::digest(der))
+}
+
 pub fn identity_v2(public_der: &[u8]) -> Result<String> {
     let digest = derive_key_fingerprint(public_der)?;
     Ok(hex_upper(&digest[..6]))

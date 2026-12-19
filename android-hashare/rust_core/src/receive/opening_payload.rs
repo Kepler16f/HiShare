@@ -238,6 +238,7 @@ pub(super) fn accept_connection_inner(
     }
 
     Ok(Session {
+        peer_fingerprint: crate::pairing_fingerprint(peer_der),
         file_count: count,
         folders,
         total_bytes: total,

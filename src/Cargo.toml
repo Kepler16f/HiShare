@@ -1,6 +1,6 @@
 [package]
 name = "hishare"
-version = "1.8.6"
+version = "0.2.0"
 edition = "2021"
 description = "HiShare —— 华为分享 / 鸿蒙星河互联协议实现，同时支持鸿蒙手机 / 鸿蒙 7 与 iPad / iPhone"
 license = "LicenseRef-PolyForm-Noncommercial-1.0.0"

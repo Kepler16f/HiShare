@@ -16,6 +16,9 @@ namespace {
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
 
+constexpr UINT_PTR kResizeTimer = 3002;
+constexpr auto kFrameInterval = std::chrono::milliseconds(16);
+
 constexpr const wchar_t kWindowClassName[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
 
 /// Registry key for app theme preference.
@@ -91,7 +94,7 @@ const wchar_t* WindowClassRegistrar::GetWindowClass() {
     WNDCLASS window_class{};
     window_class.hCursor = LoadCursor(nullptr, IDC_ARROW);
     window_class.lpszClassName = kWindowClassName;
-    window_class.style = CS_HREDRAW | CS_VREDRAW;
+    window_class.style = 0;
     window_class.cbClsExtra = 0;
     window_class.cbWndExtra = 0;
     window_class.hInstance = GetModuleHandle(nullptr);
@@ -135,7 +138,7 @@ bool Win32Window::Create(const std::wstring& title,
   double scale_factor = dpi / 96.0;
 
   HWND window = CreateWindow(
-      window_class, title.c_str(), WS_OVERLAPPEDWINDOW,
+      window_class, title.c_str(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
       Scale(origin.x, scale_factor), Scale(origin.y, scale_factor),
       Scale(size.width, scale_factor), Scale(size.height, scale_factor),
       nullptr, nullptr, GetModuleHandle(nullptr), this);
@@ -159,7 +162,7 @@ bool Win32Window::CreatePhysical(const std::wstring& title,
   const wchar_t* window_class =
       WindowClassRegistrar::GetInstance()->GetWindowClass();
 
-  HWND window = CreateWindow(window_class, title.c_str(), WS_OVERLAPPEDWINDOW,
+  HWND window = CreateWindow(window_class, title.c_str(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                              x, y, width, height, nullptr, nullptr,
                              GetModuleHandle(nullptr), this);
 
@@ -207,6 +210,9 @@ Win32Window::MessageHandler(HWND hwnd,
                             LPARAM const lparam) noexcept {
   switch (message) {
     case WM_DESTROY:
+      CancelResizeTimer();
+      in_move_size_loop_ = false;
+      child_content_ = nullptr;
       window_handle_ = nullptr;
       Destroy();
       if (quit_on_close_) {
@@ -224,14 +230,48 @@ Win32Window::MessageHandler(HWND hwnd,
 
       return 0;
     }
-    case WM_SIZE: {
-      RECT rect = GetClientArea();
-      if (child_content_ != nullptr) {
-        // Let Flutter repaint through the normal window message queue.
-        SetWindowPos(child_content_, nullptr, rect.left, rect.top,
-                     rect.right - rect.left, rect.bottom - rect.top,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
+    case WM_ENTERSIZEMOVE:
+      in_move_size_loop_ = true;
+      next_resize_ = {};
+      return 0;
+
+    case WM_EXITSIZEMOVE:
+      in_move_size_loop_ = false;
+      CancelResizeTimer();
+      ResizeChild();
+      return 0;
+
+    case WM_TIMER:
+      if (wparam == kResizeTimer) {
+        if (resize_timer_pending_) {
+          CancelResizeTimer();
+          ResizeChild();
+        }
+        return 0;
       }
+      break;
+
+    case WM_SIZE: {
+      if (!child_content_ || wparam == SIZE_MINIMIZED) {
+        CancelResizeTimer();
+        return 0;
+      }
+      // Resizing Flutter's HWND synchronously waits for its render surface.
+      // Keep the leading frame responsive and coalesce bursts. WM_TIMER is
+      // low priority, so also service an overdue frame during continuous input.
+      const auto now = std::chrono::steady_clock::now();
+      if (in_move_size_loop_ && wparam == SIZE_RESTORED && now < next_resize_) {
+        if (resize_timer_pending_) return 0;
+        const auto delay = std::chrono::ceil<std::chrono::milliseconds>(
+            next_resize_ - now);
+        if (::SetTimer(hwnd, kResizeTimer, static_cast<UINT>(delay.count()),
+                       nullptr)) {
+          resize_timer_pending_ = true;
+          return 0;
+        }
+      }
+      CancelResizeTimer();
+      ResizeChild();
       return 0;
     }
 
@@ -264,6 +304,24 @@ void Win32Window::Destroy() {
 Win32Window* Win32Window::GetThisFromHandle(HWND const window) noexcept {
   return reinterpret_cast<Win32Window*>(
       GetWindowLongPtr(window, GWLP_USERDATA));
+}
+
+void Win32Window::CancelResizeTimer() {
+  if (!resize_timer_pending_) return;
+  ::KillTimer(window_handle_, kResizeTimer);
+  resize_timer_pending_ = false;
+}
+
+void Win32Window::ResizeChild() {
+  if (!child_content_ || ::IsIconic(window_handle_)) return;
+  RECT target{}, current{};
+  if (!::GetClientRect(window_handle_, &target) ||
+      target.right <= 0 || target.bottom <= 0) return;
+  if (::GetClientRect(child_content_, &current) &&
+      ::EqualRect(&current, &target)) return;
+  next_resize_ = std::chrono::steady_clock::now() + kFrameInterval;
+  ::SetWindowPos(child_content_, nullptr, 0, 0, target.right, target.bottom,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
 }
 
 void Win32Window::SetChildContent(HWND content) {
@@ -301,6 +359,11 @@ void Win32Window::OnDestroy() {
 }
 
 void Win32Window::UpdateTheme(HWND const window) {
+  // Older Windows versions ignore unsupported DWM attributes.
+  const DWORD rounded = 2;  // DWMWCP_ROUND
+  const DWORD mica = 2;     // DWMSBT_MAINWINDOW
+  DwmSetWindowAttribute(window, 33, &rounded, sizeof(rounded));
+  DwmSetWindowAttribute(window, 38, &mica, sizeof(mica));
   DWORD light_mode;
   DWORD light_mode_size = sizeof(light_mode);
   LSTATUS result = RegGetValue(HKEY_CURRENT_USER, kGetPreferredBrightnessRegKey,

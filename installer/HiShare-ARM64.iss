@@ -1,7 +1,7 @@
-﻿#define MyAppName "HiShare"
-#define MyAppVersion "1.8.6"
+﻿#define MyAppName "hAshare"
+#define MyAppVersion "0.2.0"
 #define MyAppPublisher "LCH (Windows ARM64 Port)"
-#define MyAppURL "https://github.com/SoulLinkIly/HiShare"
+#define MyAppURL "https://github.com/Kepler16f/HiShare"
 #define MyAppExeName "hishare.exe"
 #define MyCliExeName "hishare-cli.exe"
 
@@ -19,7 +19,7 @@ DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 LicenseFile=..\LICENSE
 OutputDir=C:\Users\胡天泽\Downloads
-OutputBaseFilename=HiShare-{#MyAppVersion}-windows-arm64-setup
+OutputBaseFilename=hAshare-{#MyAppVersion}-windows-arm64-setup
 SetupIconFile=..\src\assets\hishare.ico
 UninstallDisplayIcon={app}\bin\{#MyAppExeName}
 UninstallDisplayName={#MyAppName} {#MyAppVersion} (ARM64)

@@ -325,7 +325,7 @@ class SettingsPage extends StatelessWidget {
         SwitchListTile(
           secondary: const Icon(Icons.bolt_rounded),
           title: const Text('自动接收文件'),
-          subtitle: const Text('开启后跳过 30 秒确认弹窗直接保存来件'),
+          subtitle: const Text('对所有设备生效。仅信任指定设备时，请关闭此项并到首页扫码配对。'),
           value: snap.autoAccept,
           onChanged: controller.setAutoAccept,
         ),
@@ -341,7 +341,7 @@ class SettingsPage extends StatelessWidget {
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (Platform.isWindows || Platform.isAndroid)
+              if (Platform.isWindows || Platform.isLinux || Platform.isAndroid)
                 IconButton(
                   tooltip: '打开保存位置',
                   onPressed: controller.openReceiveFolder,
@@ -357,6 +357,14 @@ class SettingsPage extends StatelessWidget {
           ),
           onTap: controller.pickSaveDirectory,
         ),
+        const Divider(height: 1),
+        SwitchListTile(
+          secondary: const Icon(Icons.folder_copy_outlined),
+          title: const Text('按文件类型分类保存'),
+          subtitle: const Text('在接收目录内按图片、文档、视频等类型分文件夹保存'),
+          value: controller.classify,
+          onChanged: controller.setClassify,
+        ),
         if (Platform.isAndroid) ...[
           const Divider(height: 1),
           SwitchListTile(
@@ -365,6 +373,18 @@ class SettingsPage extends StatelessWidget {
             subtitle: const Text('收到文件时，在应用提示和系统通知中提供打开保存位置的按钮'),
             value: controller.showReceiveLocation,
             onChanged: controller.setShowReceiveLocation,
+          ),
+          const Divider(height: 1),
+          ListTile(
+            leading: const Icon(Icons.picture_in_picture_alt_outlined),
+            title: const Text('后台接收确认弹窗'),
+            subtitle: Text(
+              controller.receiveOverlayAllowed
+                  ? '已授权：后台来件时显示接收确认弹窗'
+                  : '授权后可在其他应用上方确认来件；未授权时仍使用系统通知',
+            ),
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: controller.openReceiveOverlaySettings,
           ),
           const Divider(height: 1),
           ListTile(

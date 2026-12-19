@@ -33,6 +33,7 @@ class ShareTileService : TileService() {
     override fun onStartListening() {
         super.onStartListening()
         listening = this
+        ShareForegroundService.restoreIfNeeded(this)
         syncTileUi()
     }
 
@@ -43,7 +44,7 @@ class ShareTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        if (ShareForegroundService.isServiceRequested) {
+        if (ShareForegroundService.isServiceRunning) {
             ShareForegroundService.requestStop(this)
         } else if (!ShareForegroundService.requestStart(this, fromTile = true)) {
             retryFromTile()
@@ -70,7 +71,7 @@ class ShareTileService : TileService() {
         val tile = qsTile ?: return
         val active = ShareForegroundService.isServiceRunning
         tile.label = "hAshare"
-        tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        tile.state = if (active || ShareForegroundService.isServiceRequested) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = when {
                 active -> "已开启"
@@ -78,7 +79,7 @@ class ShareTileService : TileService() {
                 else -> "已关闭"
             }
         }
-        tile.updateTile()
+        runCatching { tile.updateTile() }.onFailure { android.util.Log.w("hAshare","Tile unavailable",it) }
     }
 }
 
