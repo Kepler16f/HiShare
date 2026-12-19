@@ -305,5 +305,3 @@ internal class ReceiveConfirmationOverlay(
         const val WRAP_CONTENT = WindowManager.LayoutParams.WRAP_CONTENT
     }
 }
-
-\n
