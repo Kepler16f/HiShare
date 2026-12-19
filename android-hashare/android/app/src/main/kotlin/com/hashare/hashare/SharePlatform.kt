@@ -205,6 +205,23 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
                 result.success(null)
             }
 
+            "canShowReceiveOverlay" -> {
+                result.success(Settings.canDrawOverlays(this))
+            }
+
+            "openReceiveOverlaySettings" -> {
+                val activity = ShareEngine.visibleActivity
+                val opened = activity != null && runCatching {
+                    activity.startActivity(
+                        Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:$packageName")
+                        )
+                    )
+                }.isSuccess
+                result.success(opened)
+            }
+
             "openReceiveLocation" -> {
                 val folder = call.argument<String>("folderUri")?.takeIf { it.isNotBlank() }?.let(Uri::parse)
                     ?: configuredReceiveFolder()

@@ -146,6 +146,7 @@ class AppController extends ChangeNotifier {
   String appVersion = '0.2.0';
   bool autoCheckUpdate = true;
   bool showReceiveLocation = true;
+  bool receiveOverlayAllowed = false;
   bool checkingUpdate = false;
   bool downloadingUpdate = false;
 
@@ -182,6 +183,7 @@ class AppController extends ChangeNotifier {
         },
         onServiceRequested: _applyAndroidServiceRequest,
         onLanChanged: _onAndroidLanChanged,
+        onConfirmationResponse: respondConfirm,
         onRequestExit: () {
           exitDesktopApp();
         },
@@ -248,7 +250,10 @@ class AppController extends ChangeNotifier {
 
       initialized = true;
       notifyListeners();
-      if (Platform.isAndroid) await NativeBridge.markAndroidCoreReady();
+      if (Platform.isAndroid) {
+        await NativeBridge.markAndroidCoreReady();
+        await refreshReceiveOverlayPermission();
+      }
     } catch (e) {
       initError = e.toString();
       initialized = true;
@@ -373,6 +378,23 @@ class AppController extends ChangeNotifier {
       }
     } catch (_) {
       onBannerMessage?.call('请在系统下拉控制中心手动编辑并添加「hAshare」开关', false);
+    }
+  }
+
+  Future<void> refreshReceiveOverlayPermission() async {
+    if (!Platform.isAndroid) return;
+    try {
+      final allowed = await NativeBridge.canShowReceiveOverlay();
+      if (allowed != receiveOverlayAllowed) {
+        receiveOverlayAllowed = allowed;
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> openReceiveOverlaySettings() async {
+    if (!await NativeBridge.openReceiveOverlaySettings()) {
+      onBannerMessage?.call('无法打开悬浮窗权限设置，请在系统设置中允许 hAshare 显示在其他应用上层', true);
     }
   }
 
@@ -1263,8 +1285,14 @@ class AppController extends ChangeNotifier {
         } else {
           unawaited(
             NativeBridge.updatePendingConfirmation(
+              id: pending.id,
               title: '收到来自 ${pending.peerName} 的分享',
               body: '${pending.fileCount} 个文件 · 点按确认是否接收',
+              peerIp: pending.peerIp,
+              info: pending.folders > 0
+                  ? '${pending.fileCount} 个文件（含 ${pending.folders} 个文件夹）'
+                  : '${pending.fileCount} 个文件',
+              size: formatBytes(pending.totalBytes),
               remainingSecs: pending.remainingSecs,
             ),
           );

@@ -376,6 +376,18 @@ class SettingsPage extends StatelessWidget {
           ),
           const Divider(height: 1),
           ListTile(
+            leading: const Icon(Icons.picture_in_picture_alt_outlined),
+            title: const Text('后台接收确认弹窗'),
+            subtitle: Text(
+              controller.receiveOverlayAllowed
+                  ? '已授权：后台来件时显示接收确认弹窗'
+                  : '授权后可在其他应用上方确认来件；未授权时仍使用系统通知',
+            ),
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: controller.openReceiveOverlaySettings,
+          ),
+          const Divider(height: 1),
+          ListTile(
             leading: const Icon(Icons.dashboard_customize_outlined),
             title: const Text('下拉快捷开关'),
             subtitle: const Text('添加到系统下拉控制中心，随时一键开启或关闭互传'),

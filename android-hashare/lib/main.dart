@@ -298,6 +298,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _onStateChanged();
+      _controller.refreshReceiveOverlayPermission();
       _controller.refreshLanInterfaces();
       if (_controller.snapshot.running) {
         _controller.triggerRefresh();

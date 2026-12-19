@@ -140,6 +140,7 @@ class NativeBridge {
     required void Function(String status, String detail) onUpdateDownloadEvent,
     void Function(int id, bool enabled)? onServiceRequested,
     void Function()? onLanChanged,
+    void Function(int id, bool accept)? onConfirmationResponse,
     void Function()? onRequestExit,
   }) {
     _channel.setMethodCallHandler((call) async {
@@ -159,6 +160,11 @@ class NativeBridge {
         }
       } else if (call.method == 'onLanChanged') {
         onLanChanged?.call();
+      } else if (call.method == 'onConfirmationResponse') {
+        final raw = call.arguments;
+        if (raw is Map && raw['id'] is int && raw['accept'] is bool) {
+          onConfirmationResponse?.call(raw['id'] as int, raw['accept'] as bool);
+        }
       } else if (call.method == 'onRequestExit') {
         onRequestExit?.call();
       }
@@ -690,14 +696,28 @@ class NativeBridge {
   });
 
   static Future<void> updatePendingConfirmation({
+    int? id,
     String? title,
     String? body,
+    String? peerIp,
+    String? info,
+    String? size,
     int? remainingSecs,
   }) => _channel.invokeMethod<void>('updatePendingConfirmation', {
+    'id': id,
     'title': title,
     'body': body,
+    'peerIp': peerIp,
+    'info': info,
+    'size': size,
     'remainingSecs': remainingSecs,
   });
+
+  static Future<bool> canShowReceiveOverlay() async =>
+      await _channel.invokeMethod<bool>('canShowReceiveOverlay') ?? false;
+
+  static Future<bool> openReceiveOverlaySettings() async =>
+      await _channel.invokeMethod<bool>('openReceiveOverlaySettings') ?? false;
 
   static Future<Map<String, dynamic>> requestAddQuickTile() async {
     if (_desktop) {
