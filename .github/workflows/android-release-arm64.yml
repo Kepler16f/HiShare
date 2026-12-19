@@ -1,0 +1,56 @@
+name: Android ARM64 Release APK
+on:
+  push:
+    branches: [codex/android-release-020-29]
+    paths:
+      - android-hashare/**
+      - .github/workflows/android-release-arm64.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: android-hashare
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 ndk;27.2.12479018'
+          accept-android-sdk-licenses: true
+      - name: Prepare Flutter SDK
+        run: |
+          git clone -q --depth=1 --branch 3.47.9 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Resolve Flutter packages
+        run: flutter pub get
+      - name: Run Flutter tests
+        run: flutter test --no-pub
+      - name: Build ARM64 release APK
+        run: flutter build apk --release --no-pub --target-platform android-arm64 --build-name=0.2.0 --build-number=29
+      - name: Verify release APK
+        run: |
+          apk=build/app/outputs/flutter-apk/app-release.apk
+          test -s "$apk"
+          aapt=$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n1)
+          apksigner=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n1)
+          test -x "$aapt" && test -x "$apksigner"
+          "$aapt" dump badging "$apk" | grep -F "package: name='com.hashare.hashare' versionCode='29' versionName='0.2.0'"
+          unzip -Z1 "$apk" | grep -Fx 'lib/arm64-v8a/libhashare_core.so'
+          unzip -Z1 "$apk" | grep -Fx 'lib/arm64-v8a/libapp.so'
+          "$apksigner" verify --verbose "$apk"
+          sha256sum "$apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hAshare-0.2.0-29-arm64-release
+          path: android-hashare/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 7
