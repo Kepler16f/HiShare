@@ -37,11 +37,10 @@ class ShareForegroundService : Service() {
         var isServiceRequested = false
             private set
         private var startPending = false
-        private var tileStartPending = false
         private var activeService: ShareForegroundService? = null
 
-        fun startForActivity(context: Context) {
-            if (sharingPrefs(context).getBoolean(KEY_SHARING_ENABLED, true)) {
+        fun startForActivity(context: Context, explicitLaunch: Boolean) {
+            if (explicitLaunch || sharingPrefs(context).getBoolean(KEY_SHARING_ENABLED, true)) {
                 requestStart(context)
             }
         }
@@ -49,30 +48,38 @@ class ShareForegroundService : Service() {
         private fun sharingPrefs(context: Context) =
             context.getSharedPreferences(SharePlatform.PREFS_NAME, Context.MODE_PRIVATE)
 
-        fun requestStart(context: Context, fromTile: Boolean = false): Boolean {
+        fun requestStart(context: Context): Boolean {
             if (isServiceRequested) return true
             if (!startPending) {
                 val intent = Intent(context, ShareForegroundService::class.java).setAction(ACTION_START)
                 try {
                     ContextCompat.startForegroundService(context, intent)
-                } catch (e: RuntimeException) {
-                    android.util.Log.w("hAshare", "Service start rejected", e)
+                } catch (_: RuntimeException) {
                     return false
                 }
-                tileStartPending = fromTile
                 startPending = true
             }
             isServiceRequested = true
             sharingPrefs(context).edit().putBoolean(KEY_SHARING_ENABLED, true).apply()
-            ShareTileService.requestSync()
+            ShareTileService.requestSync(context)
             return true
         }
 
         fun requestStop(context: Context): Boolean {
             sharingPrefs(context).edit().putBoolean(KEY_SHARING_ENABLED, false).apply()
+            return stopService(context)
+        }
+
+        private fun stopService(context: Context): Boolean {
             isServiceRequested = false
-            tileStartPending = false
-            activeService?.stopSharing()
+            val service = activeService
+            if (service != null) {
+                service.stopSharing()
+            } else {
+                startPending = false
+                context.stopService(Intent(context, ShareForegroundService::class.java))
+                ShareTileService.requestSync(context)
+            }
             return true
         }
 
@@ -84,7 +91,7 @@ class ShareForegroundService : Service() {
                 isServiceRunning = true
                 service.getSystemService(NotificationManager::class.java)
                     .notify(NOTIFICATION_ID, service.buildNotification(deviceName, port))
-                ShareTileService.requestSync()
+                ShareTileService.requestSync(service)
             } else if (error != 0) {
                 ShareEngine.platform.postTransferNotification("启动互传失败", "错误码 $error", true, "")
                 service.failStart()
@@ -126,10 +133,8 @@ class ShareForegroundService : Service() {
             return START_NOT_STICKY
         }
 
-        val retryTile = tileStartPending
-        tileStartPending = false
         startPending = false
-        if (intent == null || intent.action == ACTION_START) {
+        if (intent == null) {
             isServiceRequested = sharingPrefs(this).getBoolean(KEY_SHARING_ENABLED, false)
         }
         activeService = this
@@ -144,12 +149,8 @@ class ShareForegroundService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-        } catch (e: RuntimeException) {
-            android.util.Log.w("hAshare", "Foreground promotion rejected", e)
+        } catch (_: RuntimeException) {
             failStart()
-            if (!retryTile || !ShareTileService.retryIfListening()) {
-                android.widget.Toast.makeText(this, "系统拒绝启动互传服务", android.widget.Toast.LENGTH_LONG).show()
-            }
             return START_NOT_STICKY
         }
         if (!isServiceRequested) {
@@ -169,6 +170,11 @@ class ShareForegroundService : Service() {
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        if (activeService === this) stopService(this)
+    }
+
     override fun onDestroy() {
         mainHandler.removeCallbacks(startTimedOut)
         stopWatchingLanChanges()
@@ -177,7 +183,7 @@ class ShareForegroundService : Service() {
             isServiceRunning = false
             if (!startPending) isServiceRequested = false
             ShareEngine.setCoreEnabled(false)
-            ShareTileService.requestSync()
+            ShareTileService.requestSync(this)
         }
         releaseLocks()
         super.onDestroy()
@@ -190,7 +196,7 @@ class ShareForegroundService : Service() {
         stopWatchingLanChanges()
         releaseLocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
-        ShareTileService.requestSync()
+        ShareTileService.requestSync(this)
         stopSelf()
     }
 
@@ -272,7 +278,7 @@ class ShareForegroundService : Service() {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "hAshare 局域网快传服务",
+            "HiShare 局域网快传服务",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
             description = "保持局域网设备发现与文件接收连接在线"
@@ -309,7 +315,7 @@ class ShareForegroundService : Service() {
         ).build()
 
         return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle(if (deviceName == null) "hAshare 正在启动" else "hAshare 正在运行")
+            .setContentTitle(if (deviceName == null) "HiShare 正在启动" else "HiShare 正在运行")
             .setContentText(deviceName?.let { "设备名：$it · 端口 $port 等待互传" })
             .setSmallIcon(R.drawable.ic_qs_hashare)
             .setContentIntent(pi)

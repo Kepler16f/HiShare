@@ -40,7 +40,7 @@ class SettingsPage extends StatelessWidget {
             children: [
               Text(
                 '• TCP 传输端口可自由修改（1024–65535），不影响与华为分享 / 鸿蒙 / HiShare 互通。\n'
-                '• UDP 发现端口默认 5684（华为分享协议固定使用 5684）；若被荣耀/华为系统分享占用，hAshare 会自动复用或切入兼容模式，仅在私有 hAshare 互通避冲突时建议更改。',
+                '• UDP 发现端口默认 5684（华为分享协议固定使用 5684）；若被荣耀/华为系统分享占用，HiShare 会自动复用或切入兼容模式，仅在私有 HiShare 互通避冲突时建议更改。',
                 style: Theme.of(ctx).textTheme.bodySmall
                     ?.copyWith(height: 1.45),
               ),
@@ -120,6 +120,29 @@ class SettingsPage extends StatelessWidget {
     if (res != null && res.trim().isNotEmpty) {
       await controller.updateDeviceName(res.trim());
     }
+  }
+
+  String _idleShutdownLabel(int minutes) => minutes == 0 ? '禁用' : '$minutes 分钟';
+
+  Future<void> _editIdleShutdown(BuildContext context) async {
+    final minutes = await showDialog<int>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: const Text('闲置自动关闭'),
+        children: [
+          for (final minutes in AppController.idleShutdownOptions)
+            ListTile(
+              title: Text(_idleShutdownLabel(minutes)),
+              selected: controller.idleShutdownMinutes == minutes,
+              trailing: controller.idleShutdownMinutes == minutes
+                  ? const Icon(Icons.check_rounded)
+                  : null,
+              onTap: () => Navigator.pop(ctx, minutes),
+            ),
+        ],
+      ),
+    );
+    if (minutes != null) await controller.setIdleShutdownMinutes(minutes);
   }
 
   @override
@@ -329,40 +352,90 @@ class SettingsPage extends StatelessWidget {
           value: snap.autoAccept,
           onChanged: controller.setAutoAccept,
         ),
+        if (Platform.isAndroid) ...[
+          const Divider(height: 1),
+          ListTile(
+            leading: const Icon(Icons.picture_in_picture_alt_outlined),
+            title: const Text('接收确认悬浮窗'),
+            subtitle: Text(
+              controller.receiveOverlayAllowed
+                  ? '已允许在桌面和其他应用上方显示接收确认和进度'
+                  : '授予权限后可全局显示接收确认、进度和保存位置入口',
+            ),
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: controller.openReceiveOverlaySettings,
+          ),
+        ],
         const Divider(height: 1),
         ListTile(
           leading: const Icon(Icons.folder_outlined),
           title: const Text('文件保存位置'),
-          subtitle: Text(
-            controller.hasCustomSaveDir
-                ? '${controller.publicDirLabel}（点击更换）'
-                : '${controller.publicDirLabel}（默认 · 点击自定义目录）',
-          ),
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (Platform.isWindows || Platform.isAndroid)
-                IconButton(
-                  tooltip: '打开保存位置',
-                  onPressed: controller.openReceiveFolder,
-                  icon: const Icon(Icons.folder_open_rounded, size: 20),
+          subtitle: Platform.isAndroid
+              ? Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(controller.publicDirLabel),
+                    Wrap(
+                      spacing: 8,
+                      children: [
+                        TextButton(
+                          onPressed: controller.pickSaveDirectory,
+                          child: const Text('更改目录'),
+                        ),
+                        TextButton(
+                          onPressed: controller.openReceiveFolder,
+                          child: const Text('打开位置'),
+                        ),
+                        if (controller.hasCustomSaveDir)
+                          TextButton(
+                            onPressed: controller.resetSaveDirectory,
+                            child: const Text('恢复默认'),
+                          ),
+                      ],
+                    ),
+                  ],
+                )
+              : Text(
+                  controller.hasCustomSaveDir
+                      ? '${controller.publicDirLabel}（点击更换）'
+                      : '${controller.publicDirLabel}（默认 · 点击自定义目录）',
                 ),
-              if (controller.hasCustomSaveDir)
-                TextButton(
-                  onPressed: controller.resetSaveDirectory,
-                  child: const Text('恢复默认'),
+          trailing: Platform.isAndroid
+              ? null
+              : Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (Platform.isWindows)
+                      IconButton(
+                        tooltip: '打开保存位置',
+                        onPressed: controller.openReceiveFolder,
+                        icon: const Icon(Icons.folder_open_rounded, size: 20),
+                      ),
+                    if (controller.hasCustomSaveDir)
+                      TextButton(
+                        onPressed: controller.resetSaveDirectory,
+                        child: const Text('恢复默认'),
+                      ),
+                    const Icon(Icons.chevron_right_rounded),
+                  ],
                 ),
-              const Icon(Icons.chevron_right_rounded),
-            ],
-          ),
           onTap: controller.pickSaveDirectory,
         ),
         if (Platform.isAndroid) ...[
           const Divider(height: 1),
+          ListTile(
+            leading: const Icon(Icons.timer_outlined),
+            title: const Text('闲置自动关闭'),
+            subtitle: Text(_idleShutdownLabel(controller.idleShutdownMinutes)),
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: () => _editIdleShutdown(context),
+          ),
+          const Divider(height: 1),
           SwitchListTile(
             secondary: const Icon(Icons.folder_open_outlined),
             title: const Text('接收后显示保存位置入口'),
-            subtitle: const Text('收到文件时，在应用提示和系统通知中提供打开保存位置的按钮'),
+            subtitle: const Text('在全局接收面板和系统通知中提供打开保存位置的按钮'),
             value: controller.showReceiveLocation,
             onChanged: controller.setShowReceiveLocation,
           ),
@@ -399,7 +472,7 @@ class SettingsPage extends StatelessWidget {
               color: Theme.of(context).colorScheme.error,
             ),
             title: Text(
-              '退出 hAshare',
+              '退出 HiShare',
               style: TextStyle(color: Theme.of(context).colorScheme.error),
             ),
             subtitle: const Text('停止后台监听并彻底关闭程序'),
@@ -564,7 +637,7 @@ class SettingsPage extends StatelessWidget {
 
     return _sectionCard(
       context,
-      title: '关于 hAshare',
+      title: '关于 HiShare',
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
@@ -584,7 +657,7 @@ class SettingsPage extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     const Text(
-                      'hAshare',
+                      'HiShare',
                       style: TextStyle(
                         fontSize: 18,
                         fontWeight: FontWeight.w800,

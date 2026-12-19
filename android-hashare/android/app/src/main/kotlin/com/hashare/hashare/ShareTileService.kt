@@ -1,9 +1,10 @@
 package com.hashare.hashare
 
-import android.app.Activity
-import android.app.PendingIntent
-import android.content.Intent
+import android.content.ComponentName
+import android.content.Context
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.widget.Toast
@@ -11,17 +12,19 @@ import android.widget.Toast
 class ShareTileService : TileService() {
 
     companion object {
-        // Standard tile mode binds on panel expansion, even after process death.
-        private var listening: ShareTileService? = null
+        @Volatile
+        private var listeningTile: ShareTileService? = null
+        private val mainHandler = Handler(Looper.getMainLooper())
 
-        fun requestSync() {
-            listening?.syncTileUi()
-        }
-
-        fun retryIfListening(): Boolean {
-            val tile = listening ?: return false
-            tile.retryFromTile()
-            return true
+        fun requestSync(context: Context) {
+            mainHandler.post { listeningTile?.syncTileUi() }
+            try {
+                requestListeningState(
+                    context.applicationContext,
+                    ComponentName(context.applicationContext, ShareTileService::class.java)
+                )
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -32,12 +35,12 @@ class ShareTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
-        listening = this
+        listeningTile = this
         syncTileUi()
     }
 
     override fun onStopListening() {
-        if (listening === this) listening = null
+        if (listeningTile === this) listeningTile = null
         super.onStopListening()
     }
 
@@ -45,54 +48,26 @@ class ShareTileService : TileService() {
         super.onClick()
         if (ShareForegroundService.isServiceRequested) {
             ShareForegroundService.requestStop(this)
-        } else if (!ShareForegroundService.requestStart(this, fromTile = true)) {
-            retryFromTile()
+        } else if (!ShareForegroundService.requestStart(this)) {
+            Toast.makeText(this, "无法启动 HiShare 互传服务", Toast.LENGTH_SHORT).show()
         }
         syncTileUi()
     }
 
-    @Suppress("DEPRECATION")
-    private fun retryFromTile() {
-        val intent = Intent(this, TileStartActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        try {
-            if (Build.VERSION.SDK_INT >= 34) {
-                startActivityAndCollapse(PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE))
-            } else {
-                startActivityAndCollapse(intent)
-            }
-        } catch (e: RuntimeException) {
-            android.util.Log.w("hAshare", "Tile retry rejected", e)
-            Toast.makeText(this, "无法启动互传，请检查后台运行权限", Toast.LENGTH_LONG).show()
-        }
-    }
-
     private fun syncTileUi() {
         val tile = qsTile ?: return
-        val active = ShareForegroundService.isServiceRunning
-        tile.label = "hAshare"
+        val running = ShareForegroundService.isServiceRunning
+        val requested = ShareForegroundService.isServiceRequested
+        val active = running || requested
+        tile.label = getString(R.string.app_name)
         tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = when {
-                active -> "已开启"
-                ShareForegroundService.isServiceRequested -> "正在启动"
+                running -> "已开启"
+                requested -> "正在启动"
                 else -> "已关闭"
             }
         }
         tile.updateTile()
-    }
-}
-
-// Only used when Android denies the direct background start. Never attach Flutter UI.
-class TileStartActivity : Activity() {
-    private var attempted = false
-
-    override fun onPostResume() {
-        super.onPostResume()
-        if (attempted) return
-        attempted = true
-        if (!ShareForegroundService.requestStart(this)) {
-            Toast.makeText(this, "无法启动互传，请检查后台运行权限", Toast.LENGTH_LONG).show()
-        }
-        finish()
     }
 }

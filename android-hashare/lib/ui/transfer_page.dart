@@ -99,7 +99,7 @@ class _TransferPageState extends State<TransferPage>
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  '支持直连 Windows HiShare、其他 hAshare 或已开启分享的局域网设备。',
+                  '支持直连 Windows HiShare、其他 HiShare 或已开启分享的局域网设备。',
                   style: Theme.of(ctx).textTheme.bodySmall,
                 ),
                 const SizedBox(height: 14),
@@ -118,7 +118,7 @@ class _TransferPageState extends State<TransferPage>
                   controller: portCtrl,
                   keyboardType: TextInputType.number,
                   decoration: const InputDecoration(
-                    labelText: '端口（HiShare / hAshare 默认 5684）',
+                    labelText: '端口（HiShare 默认 5684）',
                     border: OutlineInputBorder(),
                   ),
                 ),
@@ -1639,8 +1639,8 @@ class _TransferPageState extends State<TransferPage>
           const SizedBox(height: 6),
           Text(
             campusMode
-                ? '请确保本机与鸿蒙手机、iPad（鸿蒙星河互联）、Windows HiShare 或其他 hAshare 设备连接在同一 Wi-Fi 下，且对端已开启分享。可使用「搜索」或「IP 探测」跨网段查找设备。'
-                : '请确保本机与鸿蒙手机、iPad（鸿蒙星河互联）、Windows HiShare 或其他 hAshare 设备连接在同一 Wi-Fi 下，且对端已开启分享。若在校园网跨网段环境，可在「设置 → 高级设置」中开启校园网跨网段支持。',
+                ? '请确保本机与鸿蒙手机、iPad（鸿蒙星河互联）、Windows HiShare 或其他 HiShare 设备连接在同一 Wi-Fi 下，且对端已开启分享。可使用「搜索」或「IP 探测」跨网段查找设备。'
+                : '请确保本机与鸿蒙手机、iPad（鸿蒙星河互联）、Windows HiShare 或其他 HiShare 设备连接在同一 Wi-Fi 下，且对端已开启分享。若在校园网跨网段环境，可在「设置 → 高级设置」中开启校园网跨网段支持。',
             textAlign: TextAlign.center,
             style: TextStyle(
               color: cs.onSurfaceVariant,

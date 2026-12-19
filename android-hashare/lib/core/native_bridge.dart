@@ -5,6 +5,8 @@ import 'package:flutter/services.dart';
 
 class DeviceInfo {
   final String deviceName;
+  final String deviceKind;
+  final int idleShutdownMinutes;
   final String dataDir;
   final String recvDir;
   final String publicDirLabel;
@@ -24,6 +26,8 @@ class DeviceInfo {
 
   const DeviceInfo({
     required this.deviceName,
+    this.deviceKind = 'android',
+    this.idleShutdownMinutes = 0,
     required this.dataDir,
     required this.recvDir,
     required this.publicDirLabel,
@@ -132,6 +136,8 @@ class NativeBridge {
     required void Function(String status, String detail) onUpdateDownloadEvent,
     void Function(int id, bool enabled)? onServiceRequested,
     void Function()? onLanChanged,
+    void Function(int id, bool accept)? onConfirmationResponse,
+    void Function(int id)? onReceivePanelClosed,
     void Function()? onRequestExit,
   }) {
     _channel.setMethodCallHandler((call) async {
@@ -149,6 +155,14 @@ class NativeBridge {
         if (raw is Map && raw['id'] is int) {
           onServiceRequested?.call(raw['id'] as int, raw['enabled'] == true);
         }
+      } else if (call.method == 'onConfirmationResponse') {
+        final raw = call.arguments;
+        if (raw is Map && raw['id'] is int && raw['accept'] is bool) {
+          onConfirmationResponse?.call(raw['id'] as int, raw['accept'] as bool);
+        }
+      } else if (call.method == 'onReceivePanelClosed') {
+        final id = call.arguments;
+        if (id is int) onReceivePanelClosed?.call(id);
       } else if (call.method == 'onLanChanged') {
         onLanChanged?.call();
       } else if (call.method == 'onRequestExit') {
@@ -316,7 +330,9 @@ class NativeBridge {
 
     final map = await _channel.invokeMapMethod<String, dynamic>('getDeviceInfo');
     return DeviceInfo(
-      deviceName: (map?['deviceName'] ?? 'hAshare Android').toString(),
+      deviceName: (map?['deviceName'] ?? 'HiShare Android').toString(),
+      deviceKind: (map?['deviceKind'] ?? 'android').toString(),
+      idleShutdownMinutes: (map?['idleShutdownMinutes'] as int?) ?? 0,
       dataDir: (map?['dataDir'] ?? '').toString(),
       recvDir: (map?['recvDir'] ?? '').toString(),
       publicDirLabel: (map?['publicDirLabel'] ?? 'Download/hAshare').toString(),
@@ -639,9 +655,10 @@ class NativeBridge {
   static Future<void> markAndroidCoreReady() =>
       _channel.invokeMethod<void>('coreReady');
 
-  static Future<bool> requestAndroidService(bool enabled) async =>
+  static Future<bool> requestAndroidService(bool enabled, {int? expectedRequestId}) async =>
       await _channel.invokeMethod<bool>('requestShareService', {
         'enabled': enabled,
+        if (expectedRequestId != null) 'expectedRequestId': expectedRequestId,
       }) ??
       false;
 
@@ -659,15 +676,14 @@ class NativeBridge {
     'error': error,
   });
 
-  static Future<void> updatePendingConfirmation({
-    String? title,
-    String? body,
-    int? remainingSecs,
-  }) => _channel.invokeMethod<void>('updatePendingConfirmation', {
-    'title': title,
-    'body': body,
-    'remainingSecs': remainingSecs,
-  });
+  static Future<bool> canShowReceiveOverlay() async =>
+      await _channel.invokeMethod<bool>('canShowReceiveOverlay') ?? false;
+
+  static Future<bool> openReceiveOverlaySettings() async =>
+      await _channel.invokeMethod<bool>('openReceiveOverlaySettings') ?? false;
+
+  static Future<void> updateReceivePanel(Map<String, Object?>? panel) =>
+      _channel.invokeMethod<void>('updateReceivePanel', panel);
 
   static Future<Map<String, dynamic>> requestAddQuickTile() async {
     if (Platform.isWindows) {
@@ -711,9 +727,12 @@ class NativeBridge {
   static Future<void> setShowReceiveLocation(bool enabled) =>
       _channel.invokeMethod<void>('setShowReceiveLocation', {'enabled': enabled});
 
+  static Future<void> setIdleShutdownMinutes(int minutes) =>
+      _channel.invokeMethod<void>('setIdleShutdownMinutes', {'minutes': minutes});
+
   static Future<bool> openAndroidReceiveLocation([String? folderUri]) async =>
       await _channel.invokeMethod<bool>('openReceiveLocation', {
-        'folderUri': ?folderUri,
+        if (folderUri != null) 'folderUri': folderUri,
       }) ??
       false;
 

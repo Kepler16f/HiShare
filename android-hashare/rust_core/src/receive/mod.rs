@@ -26,7 +26,6 @@ pub use clip::take_pending_clips;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::channel::Channel;
@@ -106,11 +105,10 @@ pub fn run_session(
     destination: &Path,
     display_name: &str,
     timeout: Duration,
+    progress: &AtomicU64,
 ) -> Result<ReceiveResult> {
     let started = Instant::now();
-
-    let progress = Arc::new(AtomicU64::new(0));
-    let outcome = run_session_once(session, control, destination, display_name, timeout, &progress);
+    let outcome = run_session_once(session, control, destination, display_name, timeout, progress);
     let received = progress.load(Ordering::Relaxed);
 
     let outcome = outcome.map_err(|e| {

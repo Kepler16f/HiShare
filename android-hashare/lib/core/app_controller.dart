@@ -27,6 +27,7 @@ class AppController extends ChangeNotifier {
   static const String projectRepoUrl = 'https://github.com/Kepler16f/HiShare';
   static const String upstreamRepoUrl = 'https://github.com/SoulLinkIly/HiShare';
   static const String developerName = 'Kepler16f';
+  static const idleShutdownOptions = [0, 5, 10, 30, 60];
 
   final HaShareFfi _ffi = HaShareFfi.instance;
 
@@ -53,6 +54,8 @@ class AppController extends ChangeNotifier {
   String appVersion = '0.1.3';
   bool autoCheckUpdate = true;
   bool showReceiveLocation = true;
+  bool receiveOverlayAllowed = false;
+  int idleShutdownMinutes = 0;
   bool checkingUpdate = false;
   bool downloadingUpdate = false;
 
@@ -63,13 +66,19 @@ class AppController extends ChangeNotifier {
   Timer? _nicTimer;
   Timer? _automaticUpdateTimer;
   int _androidServiceRequestId = 0;
-  int? _notifiedConfirmId;
+  final _savingReceives = <int, CoreEvent>{};
+  Map<String, Object?>? _finishedReceivePanel;
+  Timer? _receivePanelTimer;
+  String? _lastReceivePanel;
+  int _receiveOutcomeSequence = 0;
+  int _shownReceiveOutcome = 0;
+  int? _answeredConfirmId;
   int _handlingP2pReqId = 0;
   int _handledP2pDisconnectSeq = 0;
   String _lastPolledRaw = '';
   String _lastNicsSig = '';
 
-  void Function(CoreEvent ev, String? receiveFolderUri)? onEventToast;
+  void Function(CoreEvent ev)? onEventToast;
   void Function(UpdateCheckResult result)? onUpdateAvailable;
   void Function(String msg, bool isError)? onBannerMessage;
   VoidCallback? onSharedFileImport;
@@ -89,6 +98,8 @@ class AppController extends ChangeNotifier {
         },
         onServiceRequested: _applyAndroidServiceRequest,
         onLanChanged: _onAndroidLanChanged,
+        onConfirmationResponse: respondConfirm,
+        onReceivePanelClosed: _closeReceivePanel,
         onRequestExit: () {
           exitDesktopApp();
         },
@@ -105,6 +116,9 @@ class AppController extends ChangeNotifier {
       appVersion = info.versionName;
       autoCheckUpdate = info.autoCheckUpdate;
       showReceiveLocation = info.showReceiveLocation;
+      if (idleShutdownOptions.contains(info.idleShutdownMinutes)) {
+        idleShutdownMinutes = info.idleShutdownMinutes;
+      }
       themeMode = _parseThemeMode(info.themeMode);
       liquidGlassMode = LiquidGlassMode.fromName(info.liquidGlassMode);
       if (liquidGlassMode.enabled) {
@@ -120,6 +134,7 @@ class AppController extends ChangeNotifier {
         tzOffsetSecs: info.tzOffsetSecs,
       );
       _ffi.setUdpPort(configuredUdpPort);
+      if (Platform.isAndroid) _ffi.setDeviceKind(info.deviceKind);
       _ffi.setCampusMode(info.campusMode);
 
       await refreshLanInterfaces();
@@ -141,7 +156,10 @@ class AppController extends ChangeNotifier {
 
       initialized = true;
       notifyListeners();
-      if (Platform.isAndroid) await NativeBridge.markAndroidCoreReady();
+      if (Platform.isAndroid) {
+        await NativeBridge.markAndroidCoreReady();
+        await refreshReceiveOverlayPermission();
+      }
     } catch (e) {
       initError = e.toString();
       initialized = true;
@@ -171,7 +189,7 @@ class AppController extends ChangeNotifier {
   Future<void> startService() async {
     if (Platform.isAndroid) {
       if (!await NativeBridge.requestAndroidService(true)) {
-        onBannerMessage?.call('无法启动 hAshare 互传服务', true);
+        onBannerMessage?.call('无法启动 HiShare 互传服务', true);
       }
       return;
     }
@@ -246,6 +264,23 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  Future<void> refreshReceiveOverlayPermission() async {
+    if (!Platform.isAndroid) return;
+    try {
+      final allowed = await NativeBridge.canShowReceiveOverlay();
+      if (allowed != receiveOverlayAllowed) {
+        receiveOverlayAllowed = allowed;
+        _syncReceivePanel(force: true);
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> openReceiveOverlaySettings() async {
+    if (await NativeBridge.openReceiveOverlaySettings()) return;
+    onBannerMessage?.call('请在系统设置中允许 HiShare 显示在其他应用上层', false);
+  }
+
   Future<void> requestAddQuickTile() async {
     try {
       final res = await NativeBridge.requestAddQuickTile();
@@ -253,26 +288,26 @@ class AppController extends ChangeNotifier {
       final code = (res['code'] as num?)?.toInt() ?? -1;
       if (!supported) {
         onBannerMessage?.call(
-          '请在系统下拉控制中心点击编辑，找到「hAshare」快捷开关拖入面板',
+          '请在系统下拉控制中心点击编辑，找到「HiShare」快捷开关拖入面板',
           false,
         );
         return;
       }
       if (code == 2) {
-        onBannerMessage?.call('已将「hAshare」添加到系统下拉快捷开关', false);
+        onBannerMessage?.call('已将「HiShare」添加到系统下拉快捷开关', false);
       } else if (code == 1) {
-        onBannerMessage?.call('「hAshare」已在系统下拉快捷开关中', false);
+        onBannerMessage?.call('「HiShare」已在系统下拉快捷开关中', false);
       } else if (code == 0) {
         onBannerMessage?.call('已取消添加快捷开关', false);
       } else {
         onBannerMessage?.call(
-          '请在系统下拉控制中心手动编辑并添加「hAshare」开关',
+          '请在系统下拉控制中心手动编辑并添加「HiShare」开关',
           false,
         );
       }
     } catch (_) {
       onBannerMessage?.call(
-        '请在系统下拉控制中心手动编辑并添加「hAshare」开关',
+        '请在系统下拉控制中心手动编辑并添加「HiShare」开关',
         false,
       );
     }
@@ -656,7 +691,27 @@ class AppController extends ChangeNotifier {
   Future<void> setShowReceiveLocation(bool enabled) async {
     await NativeBridge.setShowReceiveLocation(enabled);
     showReceiveLocation = enabled;
+    if (!enabled) _clearFinishedReceivePanel();
+    _syncReceivePanel();
     notifyListeners();
+  }
+
+  Future<void> setIdleShutdownMinutes(int minutes) async {
+    if (!idleShutdownOptions.contains(minutes)) return;
+    try {
+      await NativeBridge.setIdleShutdownMinutes(minutes);
+      idleShutdownMinutes = minutes;
+      noteUserActivity();
+      notifyListeners();
+    } catch (_) {
+      onBannerMessage?.call('无法保存闲置自动关闭设置', true);
+    }
+  }
+
+  void noteUserActivity() {
+    if (Platform.isAndroid && initialized && idleShutdownMinutes > 0) {
+      _ffi.resetIdleClock();
+    }
   }
 
   Future<void> setAutostart(bool enabled) async {
@@ -860,7 +915,9 @@ class AppController extends ChangeNotifier {
   }
 
   void respondConfirm(int id, bool accept) {
-    _ffi.respondConfirm(id, accept);
+    if (_answeredConfirmId != id && _ffi.respondConfirm(id, accept) == 0) {
+      _answeredConfirmId = id;
+    }
     _poll();
   }
 
@@ -946,6 +1003,15 @@ class AppController extends ChangeNotifier {
 
   void _poll() {
     try {
+      if (Platform.isAndroid &&
+          idleShutdownMinutes > 0 &&
+          snapshot.running &&
+          _ffi.stopIfIdle(idleShutdownMinutes)) {
+        unawaited(NativeBridge.requestAndroidService(
+          false,
+          expectedRequestId: _androidServiceRequestId,
+        ));
+      }
       final raw = _ffi.pollStateRaw();
       if (raw == _lastPolledRaw) {
         return;
@@ -954,19 +1020,6 @@ class AppController extends ChangeNotifier {
       final map = jsonDecode(raw) as Map<String, dynamic>;
       final next = EngineSnapshot.fromJson(map);
       snapshot = next;
-      final pending = next.pendingConfirm;
-      if (Platform.isAndroid && pending?.id != _notifiedConfirmId) {
-        _notifiedConfirmId = pending?.id;
-        if (pending == null) {
-          unawaited(NativeBridge.updatePendingConfirmation());
-        } else {
-          unawaited(NativeBridge.updatePendingConfirmation(
-            title: '收到来自 ${pending.peerName} 的分享',
-            body: '${pending.fileCount} 个文件 · 点按确认是否接收',
-            remainingSecs: pending.remainingSecs,
-          ));
-        }
-      }
       _syncSavedDevicesWithPeers(next.peers);
       final p2pReq = next.pendingP2p;
       if (p2pReq != null && p2pReq.id > 0) {
@@ -984,6 +1037,7 @@ class AppController extends ChangeNotifier {
           _handleEvent(ev);
         }
       }
+      _syncReceivePanel();
       notifyListeners();
     } catch (_) {}
   }
@@ -1024,18 +1078,107 @@ class AppController extends ChangeNotifier {
     } catch (_) {}
   }
 
+  Map<String, Object?> _sharePanel(IncomingShare share, bool confirming) {
+    final total = share.totalBytes;
+    final written = share.written;
+    return {
+      'id': share.id,
+      'phase': confirming ? 'confirm' : 'running',
+      'title': confirming ? '收到来自 ${share.peerName} 的分享' : '正在接收',
+      'subtitle': confirming ? share.peerIp : '来自 ${share.peerName}',
+      'info': share.folders > 0
+          ? '${share.fileCount} 个文件（含 ${share.folders} 个文件夹）'
+          : '${share.fileCount} 个文件',
+      'size': confirming
+          ? formatBytes(total)
+          : total > 0
+              ? '${formatBytes(written)} / ${formatBytes(total)}'
+              : formatBytes(written),
+      'progress': total > 0 ? (written * 1000 ~/ total).clamp(0, 1000) : null,
+      if (confirming) 'remainingSecs': share.remainingSecs,
+    };
+  }
+
+  void _syncReceivePanel({bool force = false}) {
+    if (!Platform.isAndroid) return;
+    Map<String, Object?>? panel;
+    if (snapshot.running) {
+      final pending = snapshot.pendingConfirm;
+      final newest = snapshot.incoming.lastOrNull;
+      if (pending != null && !snapshot.incoming.any((share) => share.id == pending.id)) {
+        panel = _sharePanel(pending, true);
+      } else if (showReceiveLocation) {
+        final saving = _savingReceives.entries.lastOrNull;
+        if (saving != null && saving.key >= (newest?.id ?? 0)) {
+          panel = {
+            'id': saving.key,
+            'phase': 'saving',
+            'title': '正在保存文件',
+            'info': '${saving.value.savedPaths.length} 个文件',
+            'size': formatBytes(saving.value.bytes),
+          };
+        } else if (newest != null && newest.id != _finishedReceivePanel?['id']) {
+          panel = _sharePanel(newest, false);
+        } else {
+          panel = _finishedReceivePanel;
+        }
+      }
+    }
+    final encoded = jsonEncode(panel);
+    if (!force && encoded == _lastReceivePanel) return;
+    _lastReceivePanel = encoded;
+    unawaited(NativeBridge.updateReceivePanel(panel));
+  }
+
+  void _clearFinishedReceivePanel() {
+    _receivePanelTimer?.cancel();
+    _finishedReceivePanel = null;
+  }
+
+  void _closeReceivePanel(int id) {
+    if (_finishedReceivePanel?['id'] != id) return;
+    _clearFinishedReceivePanel();
+    _syncReceivePanel();
+  }
+
+  void _finishReceivePanel(CoreEvent event, int sequence, String? folder) {
+    final id = event.receiveId;
+    if (id == null || !showReceiveLocation || sequence < _shownReceiveOutcome) return;
+    _shownReceiveOutcome = sequence;
+    _clearFinishedReceivePanel();
+    _finishedReceivePanel = {
+      'id': id,
+      'phase': 'finished',
+      'title': event.title,
+      'info': event.body,
+      'folderUri': folder,
+    };
+    _receivePanelTimer = Timer(const Duration(seconds: 10), () => _closeReceivePanel(id));
+    _syncReceivePanel();
+  }
+
   Future<void> _handleEvent(CoreEvent ev) async {
     String? receiveFolderUri;
+    final id = Platform.isAndroid ? ev.receiveId : null;
+    final sequence = id != null ? ++_receiveOutcomeSequence : 0;
     if (ev.kind == 'clip' && ev.clipText != null) {
       await NativeBridge.copyToClipboard(ev.clipText!);
     }
     if (ev.kind == 'recv_ok' && ev.savedPaths.isNotEmpty) {
-      final exported = await NativeBridge.exportToPublicDownloads(ev.savedPaths);
+      if (id != null) _savingReceives[id] = ev;
+      _syncReceivePanel();
+      List<ReceiveExport?> exported;
+      try {
+        exported = await NativeBridge.exportToPublicDownloads(ev.savedPaths);
+      } catch (_) {
+        exported = const [];
+      }
+      if (id != null) _savingReceives.remove(id);
       for (var i = 0; i < ev.savedPaths.length; i++) {
         final p = ev.savedPaths[i];
         final name = p.split(RegExp(r'[/\\]')).last;
         final exp = i < exported.length ? exported[i] : null;
-        if (Platform.isAndroid) {
+        if (Platform.isAndroid && showReceiveLocation) {
           receiveFolderUri ??= exp?.folderUri;
         }
         recentSaved.insert(
@@ -1056,6 +1199,7 @@ class AppController extends ChangeNotifier {
     } else if (ev.kind == 'send_ok' || ev.kind == 'send_err' || ev.kind == 'recv_err') {
       refreshHistory();
     }
+    if (id != null) _finishReceivePanel(ev, sequence, receiveFolderUri);
     if (ev.kind == 'recv_ok' ||
         ev.kind == 'clip' ||
         ev.kind == 'recv_err' ||
@@ -1079,7 +1223,7 @@ class AppController extends ChangeNotifier {
         receiveCompleted: ev.kind == 'recv_ok',
       );
     }
-    onEventToast?.call(ev, showReceiveLocation ? receiveFolderUri : null);
+    onEventToast?.call(ev);
   }
 
   @override
@@ -1087,6 +1231,7 @@ class AppController extends ChangeNotifier {
     _pollTimer?.cancel();
     _nicTimer?.cancel();
     _automaticUpdateTimer?.cancel();
+    _receivePanelTimer?.cancel();
     super.dispose();
   }
 }

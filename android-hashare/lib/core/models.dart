@@ -124,6 +124,8 @@ class SavedDevice {
     switch (kind) {
       case 'phone':
         return '手机';
+      case 'android':
+        return 'Android 设备';
       case 'tablet':
         return '平板 / iPad';
       case 'computer':
@@ -174,7 +176,9 @@ class PeerDevice {
   String get kindLabel {
     switch (kind) {
       case 'phone':
-        return '鸿蒙手机';
+        return '手机';
+      case 'android':
+        return 'Android 设备';
       case 'tablet':
         return '平板 / iPad';
       case 'computer':
@@ -185,7 +189,7 @@ class PeerDevice {
   }
 }
 
-class PendingConfirm {
+class IncomingShare {
   final int id;
   final String peerIp;
   final String peerName;
@@ -193,8 +197,9 @@ class PendingConfirm {
   final int folders;
   final int totalBytes;
   final int remainingSecs;
+  final int written;
 
-  const PendingConfirm({
+  const IncomingShare({
     required this.id,
     required this.peerIp,
     required this.peerName,
@@ -202,10 +207,11 @@ class PendingConfirm {
     required this.folders,
     required this.totalBytes,
     required this.remainingSecs,
+    required this.written,
   });
 
-  factory PendingConfirm.fromJson(Map<String, dynamic> j) {
-    return PendingConfirm(
+  factory IncomingShare.fromJson(Map<String, dynamic> j) {
+    return IncomingShare(
       id: (j['id'] as num?)?.toInt() ?? 0,
       peerIp: (j['peer_ip'] ?? '').toString(),
       peerName: (j['peer_name'] ?? '').toString(),
@@ -213,6 +219,7 @@ class PendingConfirm {
       folders: (j['folders'] as num?)?.toInt() ?? 0,
       totalBytes: (j['total_bytes'] as num?)?.toInt() ?? 0,
       remainingSecs: (j['remaining_secs'] as num?)?.toInt() ?? 0,
+      written: (j['written'] as num?)?.toInt() ?? 0,
     );
   }
 }
@@ -282,6 +289,8 @@ class CoreEvent {
   final List<String> savedPaths;
   final String? clipText;
   final int timestampMs;
+  final int? receiveId;
+  final int bytes;
 
   const CoreEvent({
     required this.kind,
@@ -290,6 +299,8 @@ class CoreEvent {
     required this.savedPaths,
     required this.clipText,
     required this.timestampMs,
+    this.receiveId,
+    this.bytes = 0,
   });
 
   factory CoreEvent.fromJson(Map<String, dynamic> j) {
@@ -304,6 +315,8 @@ class CoreEvent {
       savedPaths: paths,
       clipText: j['clip_text']?.toString(),
       timestampMs: (j['timestamp_ms'] as num?)?.toInt() ?? 0,
+      receiveId: (j['receive_id'] as num?)?.toInt(),
+      bytes: (j['bytes'] as num?)?.toInt() ?? 0,
     );
   }
 }
@@ -350,7 +363,8 @@ class EngineSnapshot {
   final List<String> localIps;
   final String identityShort;
   final List<PeerDevice> peers;
-  final PendingConfirm? pendingConfirm;
+  final IncomingShare? pendingConfirm;
+  final List<IncomingShare> incoming;
   final PendingP2pRequest? pendingP2p;
   final int p2pDisconnectSeq;
   final List<ActiveTransfer> activeTransfers;
@@ -376,6 +390,7 @@ class EngineSnapshot {
     required this.identityShort,
     required this.peers,
     required this.pendingConfirm,
+    this.incoming = const [],
     this.pendingP2p,
     this.p2pDisconnectSeq = 0,
     required this.activeTransfers,
@@ -449,8 +464,12 @@ class EngineSnapshot {
       identityShort: (j['identity_short'] ?? '').toString(),
       peers: peers,
       pendingConfirm: confirmMap is Map<String, dynamic>
-          ? PendingConfirm.fromJson(confirmMap)
+          ? IncomingShare.fromJson(confirmMap)
           : null,
+      incoming: ((j['incoming'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(IncomingShare.fromJson)
+          .toList(),
       pendingP2p: p2pMap is Map<String, dynamic>
           ? PendingP2pRequest.fromJson(p2pMap)
           : null,

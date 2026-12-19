@@ -1,9 +1,10 @@
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::io::Read;
 use std::net::{Ipv4Addr, TcpStream};
 use std::os::raw::c_char;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -13,14 +14,34 @@ use crate::transmit;
 
 const CONFIRM_TIMEOUT_SECS: u64 = 30;
 const DRAIN_MAX: usize = 64 * 1024;
+const MAX_RECEIVERS: usize = 16;
 
-struct PendingConfirm {
+struct IncomingShare {
     id: u64,
     peer_ip: String,
     peer_name: String,
     file_count: u32,
     folders: u32,
     total_bytes: u64,
+    written: AtomicU64,
+}
+
+impl IncomingShare {
+    fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id,
+            "peer_ip": self.peer_ip,
+            "peer_name": self.peer_name,
+            "file_count": self.file_count,
+            "folders": self.folders,
+            "total_bytes": self.total_bytes,
+            "written": self.written.load(Ordering::Relaxed),
+        })
+    }
+}
+
+struct PendingConfirm {
+    share: Arc<IncomingShare>,
     created: Instant,
     decision: Arc<AtomicI32>,
 }
@@ -64,13 +85,14 @@ struct Engine {
     dismissed_subnets: Mutex<Vec<[u8; 3]>>,
     peer_udp_ports: Mutex<std::collections::HashMap<Ipv4Addr, u16>>,
     pending_confirm: Mutex<Option<PendingConfirm>>,
-    next_confirm_id: AtomicU64,
+    next_receive_id: AtomicU64,
+    incoming: Mutex<BTreeMap<u64, Arc<IncomingShare>>>,
     pending_p2p: Mutex<Option<PendingP2p>>,
     p2p_result: Mutex<Option<P2pResult>>,
     next_p2p_id: AtomicU64,
     p2p_disconnect_seq: AtomicU64,
     events: Mutex<Vec<serde_json::Value>>,
-    active_conns: Arc<AtomicUsize>,
+    idle: Mutex<ServiceIdle>,
 }
 
 impl Engine {
@@ -100,13 +122,14 @@ impl Engine {
             dismissed_subnets: Mutex::new(Vec::new()),
             peer_udp_ports: Mutex::new(std::collections::HashMap::new()),
             pending_confirm: Mutex::new(None),
-            next_confirm_id: AtomicU64::new(1),
+            next_receive_id: AtomicU64::new(1),
+            incoming: Mutex::new(BTreeMap::new()),
             pending_p2p: Mutex::new(None),
             p2p_result: Mutex::new(None),
             next_p2p_id: AtomicU64::new(1),
             p2p_disconnect_seq: AtomicU64::new(0),
             events: Mutex::new(Vec::new()),
-            active_conns: Arc::new(AtomicUsize::new(0)),
+            idle: Mutex::new(ServiceIdle::new(Instant::now())),
         }
     }
 
@@ -393,16 +416,61 @@ fn foreign_peer(peer: &str) -> bool {
     }
 }
 
-struct ActivePermit(Arc<AtomicUsize>);
-impl ActivePermit {
-    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::Relaxed);
-        Self(counter.clone())
+struct ServiceIdle {
+    idle_since: Instant,
+    active: usize,
+    receivers: usize,
+    closing: bool,
+}
+
+impl ServiceIdle {
+    fn new(now: Instant) -> Self {
+        Self { idle_since: now, active: 0, receivers: 0, closing: false }
+    }
+
+    fn begin(&mut self, receiving: bool) -> bool {
+        if receiving && (self.closing || self.receivers >= MAX_RECEIVERS) {
+            return false;
+        }
+        self.active += 1;
+        self.receivers += usize::from(receiving);
+        true
+    }
+
+    fn end(&mut self, receiving: bool, now: Instant) {
+        self.active -= 1;
+        self.receivers -= usize::from(receiving);
+        self.idle_since = now;
+    }
+
+    fn claim_timeout(&mut self, now: Instant, timeout: Duration) -> bool {
+        if self.closing || self.active != 0 || now.duration_since(self.idle_since) < timeout {
+            return false;
+        }
+        self.closing = true;
+        true
     }
 }
-impl Drop for ActivePermit {
+
+struct TransferPermit {
+    idle: &'static Mutex<ServiceIdle>,
+    receiving: bool,
+}
+
+impl TransferPermit {
+    fn acquire(eng: &'static Engine, receiving: bool) -> Option<Self> {
+        let mut idle = eng.idle.lock().unwrap_or_else(|error| error.into_inner());
+        if receiving && !eng.running.load(Ordering::SeqCst) {
+            return None;
+        }
+        idle.begin(receiving).then(|| Self { idle: &eng.idle, receiving })
+    }
+}
+
+impl Drop for TransferPermit {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.idle.lock().unwrap_or_else(|error| error.into_inner())
+            .end(self.receiving, Instant::now());
     }
 }
 
@@ -544,30 +612,20 @@ fn probe_stream(stream: &TcpStream, sink: &mut Vec<u8>) -> ProbeState {
     state
 }
 
-fn ask_confirm(
-    peer_ip: &str,
-    file_count: u32,
-    folders: u32,
-    total_bytes: u64,
-    stream: Option<TcpStream>,
-) -> (bool, Vec<u8>) {
+fn ask_confirm(share: &Arc<IncomingShare>, stream: Option<TcpStream>) -> (bool, Vec<u8>) {
     let eng = engine();
     if eng.auto_accept.load(Ordering::SeqCst) {
         return (true, Vec::new());
     }
 
-    let id = eng.next_confirm_id.fetch_add(1, Ordering::SeqCst);
     let decision = Arc::new(AtomicI32::new(-1));
-    let peer_name = crate::peers::name_for_host(peer_ip).unwrap_or_else(|| peer_ip.to_string());
-
     if let Ok(mut slot) = eng.pending_confirm.lock() {
+        // Only one request can own the confirmation panel at a time.
+        if slot.is_some() {
+            return (false, Vec::new());
+        }
         *slot = Some(PendingConfirm {
-            id,
-            peer_ip: peer_ip.to_string(),
-            peer_name,
-            file_count,
-            folders,
-            total_bytes,
+            share: Arc::clone(share),
             created: Instant::now(),
             decision: decision.clone(),
         });
@@ -597,12 +655,6 @@ fn ask_confirm(
             }
         }
         std::thread::sleep(Duration::from_millis(50));
-    }
-
-    if let Ok(mut slot) = eng.pending_confirm.lock() {
-        if slot.as_ref().map(|p| p.id) == Some(id) {
-            *slot = None;
-        }
     }
 
     (accepted, drained)
@@ -1017,20 +1069,33 @@ fn serve_one(
         Err(_) => return,
     };
 
-    let (accepted, drained) = ask_confirm(
-        &session.peer,
-        session.file_count,
-        session.folders,
-        session.total_bytes,
-        channel.try_clone_stream().ok(),
-    );
+    let share = Arc::new(IncomingShare {
+        id: eng.next_receive_id.fetch_add(1, Ordering::Relaxed),
+        peer_ip: session.peer.clone(),
+        peer_name: crate::peers::name_for_host(&session.peer).unwrap_or_else(|| session.peer.clone()),
+        file_count: session.file_count,
+        folders: session.folders,
+        total_bytes: session.total_bytes,
+        written: AtomicU64::new(0),
+    });
+    let (accepted, drained) = ask_confirm(&share, channel.try_clone_stream().ok());
     session.accepted = accepted;
+    if accepted {
+        if let Ok(mut active) = eng.incoming.lock() {
+            active.insert(share.id, Arc::clone(&share));
+        }
+    }
+    if let Ok(mut slot) = eng.pending_confirm.lock() {
+        if slot.as_ref().is_some_and(|pending| pending.share.id == share.id) {
+            *slot = None;
+        }
+    }
     crate::receive::record_drained(channel, &session, drained);
 
-    let peer_label =
-        crate::peers::name_for_host(&session.peer).unwrap_or_else(|| session.peer.clone());
-
-    match crate::receive::run_session(&session, channel, dest, name, Duration::from_secs(600)) {
+    let peer_label = &share.peer_name;
+    match crate::receive::run_session(
+        &session, channel, dest, name, Duration::from_secs(600), &share.written,
+    ) {
         Ok(_) if !session.accepted => {
             eng.push_event(serde_json::json!({
                 "kind": "recv_rejected",
@@ -1059,6 +1124,7 @@ fn serve_one(
             if !saved_paths.is_empty() {
                 eng.push_event(serde_json::json!({
                     "kind": "recv_ok",
+                    "receive_id": share.id,
                     "title": "接收完成",
                     "body": format!(
                         "来自 {}：{} 个文件（{}）",
@@ -1076,11 +1142,17 @@ fn serve_one(
             if session.accepted {
                 eng.push_event(serde_json::json!({
                     "kind": "recv_err",
+                    "receive_id": share.id,
                     "title": e.kind().title_for(true),
                     "body": format!("{peer_label}：{}", e.user_message()),
                     "timestamp_ms": crate::clock::now_millis(),
                 }));
             }
+        }
+    }
+    if accepted {
+        if let Ok(mut active) = eng.incoming.lock() {
+            active.remove(&share.id);
         }
     }
 }
@@ -1181,6 +1253,15 @@ pub unsafe extern "C" fn hashare_set_nics(nics_json: *const c_char) -> i32 {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn hashare_set_device_kind(kind: *const c_char) -> i32 {
+    let Some(kind) = cstr_to_string(kind) else { return -1 };
+    if !discovery::set_device_kind(&kind) {
+        return -2;
+    }
+    0
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn hashare_set_device_name(name: *const c_char) -> i32 {
     let Some(s) = cstr_to_string(name) else {
         return -1;
@@ -1231,6 +1312,11 @@ pub extern "C" fn hashare_start_service(port: u16) -> i32 {
     let eng = engine();
     if eng.running.swap(true, Ordering::SeqCst) {
         return 0;
+    }
+    {
+        let mut idle = eng.idle.lock().unwrap_or_else(|error| error.into_inner());
+        idle.closing = false;
+        idle.idle_since = Instant::now();
     }
 
     // Wait briefly for any previous worker threads to drop sockets before re-binding
@@ -1321,7 +1407,6 @@ pub extern "C" fn hashare_start_service(port: u16) -> i32 {
             let _tcp_guard = TcpAliveGuard;
 
             let eng = engine();
-            const MAX_CONCURRENT: usize = 16;
             while eng.running.load(Ordering::SeqCst) {
                 let mut channel = match listener.accept(Duration::from_millis(350)) {
                     Ok(c) => c,
@@ -1334,13 +1419,10 @@ pub extern "C" fn hashare_start_service(port: u16) -> i32 {
                 if foreign_peer(&peer) {
                     continue;
                 }
-                if eng.active_conns.load(Ordering::Relaxed) >= MAX_CONCURRENT {
-                    continue;
-                }
+                let Some(permit) = TransferPermit::acquire(eng, true) else { continue };
                 let dest = eng.dest_dir();
                 let name = eng.device_name();
                 let key = private.clone();
-                let permit = ActivePermit::acquire(&eng.active_conns);
 
                 let _ = std::thread::Builder::new()
                     .name("hashare-recv".to_string())
@@ -1425,6 +1507,9 @@ fn broadcast_goodbye(eng: &Engine) {
 #[no_mangle]
 pub extern "C" fn hashare_stop_service() -> i32 {
     let eng = engine();
+    if !eng.running.load(Ordering::SeqCst) {
+        return 0;
+    }
     broadcast_goodbye(eng);
     eng.deep_scan_cancel.store(true, Ordering::SeqCst);
     eng.running.store(false, Ordering::SeqCst);
@@ -1441,6 +1526,31 @@ pub extern "C" fn hashare_stop_service() -> i32 {
         std::thread::sleep(Duration::from_millis(25));
     }
     0
+}
+
+#[no_mangle]
+pub extern "C" fn hashare_reset_idle_clock() -> i32 {
+    let mut idle = engine().idle.lock().unwrap_or_else(|error| error.into_inner());
+    idle.idle_since = Instant::now();
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn hashare_stop_if_idle(minutes: i32) -> i32 {
+    if !matches!(minutes, 5 | 10 | 30 | 60) {
+        return 0;
+    }
+    let eng = engine();
+    {
+        let mut idle = eng.idle.lock().unwrap_or_else(|error| error.into_inner());
+        if !eng.running.load(Ordering::SeqCst)
+            || !idle.claim_timeout(Instant::now(), Duration::from_secs(minutes as u64 * 60))
+        {
+            return 0;
+        }
+    }
+    hashare_stop_service();
+    1
 }
 
 #[no_mangle]
@@ -1804,9 +1914,10 @@ pub extern "C" fn hashare_respond_confirm(confirm_id: u64, accept: i32) -> i32 {
     let eng = engine();
     if let Ok(slot) = eng.pending_confirm.lock() {
         if let Some(p) = slot.as_ref() {
-            if p.id == confirm_id {
-                p.decision.store(if accept != 0 { 1 } else { 0 }, Ordering::SeqCst);
-                return 0;
+            if p.share.id == confirm_id && p.created.elapsed() < Duration::from_secs(CONFIRM_TIMEOUT_SECS) {
+                if p.decision.compare_exchange(-1, i32::from(accept != 0), Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                    return 0;
+                }
             }
         }
     }
@@ -1889,9 +2000,11 @@ pub unsafe extern "C" fn hashare_send_files(
         port
     };
 
+    let Some(permit) = TransferPermit::acquire(eng, false) else { return -6 };
     let spawned = std::thread::Builder::new()
         .name("hashare-send".to_string())
         .spawn(move || {
+            let _permit = permit;
             let eng = engine();
             let _busy_peer = crate::peers::BusyHostGuard::new(&host_str);
             let target_name =
@@ -1990,18 +2103,16 @@ pub extern "C" fn hashare_poll_state() -> *mut c_char {
             slot.as_ref().map(|p| {
                 let elapsed = p.created.elapsed().as_secs();
                 let rem = CONFIRM_TIMEOUT_SECS.saturating_sub(elapsed);
-                serde_json::json!({
-                    "id": p.id,
-                    "peer_ip": p.peer_ip,
-                    "peer_name": p.peer_name,
-                    "file_count": p.file_count,
-                    "folders": p.folders,
-                    "total_bytes": p.total_bytes,
-                    "remaining_secs": rem,
-                })
+                let mut snapshot = p.share.snapshot();
+                snapshot["remaining_secs"] = rem.into();
+                snapshot
             })
         })
         .unwrap_or(serde_json::Value::Null);
+
+    let incoming: Vec<_> = eng.incoming.lock()
+        .map(|active| active.values().map(|share| share.snapshot()).collect())
+        .unwrap_or_default();
 
     let active_transfers: Vec<serde_json::Value> = crate::progress::snapshot()
         .into_iter()
@@ -2085,6 +2196,7 @@ pub extern "C" fn hashare_poll_state() -> *mut c_char {
         "identity_short": identity_short,
         "peers": peers,
         "pending_confirm": pending_confirm,
+        "incoming": incoming,
         "pending_p2p": pending_p2p,
         "p2p_disconnect_seq": eng.p2p_disconnect_seq.load(Ordering::SeqCst),
         "active_transfers": active_transfers,
@@ -2136,4 +2248,43 @@ pub extern "C" fn hashare_clear_history() -> i32 {
     let path = crate::history::log_file();
     let _ = std::fs::remove_file(&path);
     0
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    #[test]
+    fn an_entire_idle_interval_is_required_after_the_last_operation_ends() {
+        let start = Instant::now();
+        let at = |minutes: u64| start + Duration::from_secs(minutes * 60);
+        let timeout = Duration::from_secs(5 * 60);
+        let mut idle = ServiceIdle::new(start);
+
+        assert!(!idle.claim_timeout(at(4), timeout));
+        assert!(idle.begin(true)); // Incoming request is waiting for confirmation.
+        assert!(idle.begin(false)); // An outgoing transfer can overlap the request.
+        assert!(!idle.claim_timeout(at(9), timeout));
+
+        idle.end(true, at(9)); // A rejection closes the incoming request.
+        assert!(!idle.claim_timeout(at(15), timeout));
+        idle.end(false, at(16));
+
+        assert!(!idle.claim_timeout(at(20), timeout));
+        assert!(idle.claim_timeout(at(21), timeout));
+        assert!(!idle.begin(true));
+        assert!(!idle.claim_timeout(at(22), timeout));
+    }
+
+    #[test]
+    fn a_short_rejected_request_still_resets_the_clock() {
+        let start = Instant::now();
+        let timeout = Duration::from_secs(300);
+        let mut idle = ServiceIdle::new(start);
+        assert!(idle.begin(true));
+        let ended = start + Duration::from_secs(290);
+        idle.end(true, ended);
+        assert!(!idle.claim_timeout(start + timeout, timeout));
+        assert!(idle.claim_timeout(ended + timeout, timeout));
+    }
 }

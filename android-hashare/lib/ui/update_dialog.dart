@@ -112,8 +112,8 @@ class UpdateDialog extends StatelessWidget {
                         const SizedBox(height: 2),
                         Text(
                           Platform.isWindows
-                              ? 'hAshare for Windows'
-                              : 'hAshare for Android',
+                              ? 'HiShare for Windows'
+                              : 'HiShare for Android',
                           style: TextStyle(
                             fontSize: 12,
                             color: cs.onSurfaceVariant,

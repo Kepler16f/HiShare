@@ -12,6 +12,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.net.wifi.p2p.WifiP2pConfig
@@ -23,6 +24,7 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.telephony.TelephonyManager
 import android.webkit.MimeTypeMap
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -49,6 +51,7 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
         const val KEY_CUSTOM_SAVE_TREE_URI = "custom_save_tree_uri"
         const val KEY_CUSTOM_SAVE_LABEL = "custom_save_label"
         private const val KEY_SHOW_RECEIVE_LOCATION = "show_receive_location"
+        private const val KEY_IDLE_SHUTDOWN_MINUTES = "idle_shutdown_minutes"
         const val KEY_TCP_PORT = "tcp_port"
         const val KEY_UDP_PORT = "udp_port"
         const val KEY_CAMPUS_MODE = "campus_cross_subnet_enabled"
@@ -57,7 +60,6 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
         const val KEY_SAVED_DEVICES_JSON = "saved_devices_json"
 
         private const val TRANSFER_NOTIF_CHANNEL_ID = "hashare_transfer_alerts"
-        private const val CONFIRMATION_NOTIFICATION_ID = 6100
         private val transferNotifCounter = AtomicInteger(6100)
     }
 
@@ -69,7 +71,6 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
         when (call.method) {
             "getDeviceInfo" -> {
                 val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                if (prefs.contains("receive_browser")) prefs.edit().remove("receive_browser").apply()
                 val dataDir = File(filesDir, "hashare").apply { mkdirs() }
                 val recvDir = File(
                     getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir,
@@ -93,6 +94,8 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
                 result.success(
                     mapOf(
                         "deviceName" to deviceName,
+                        "deviceKind" to resolveDeviceKind(),
+                        "idleShutdownMinutes" to prefs.getInt(KEY_IDLE_SHUTDOWN_MINUTES, 0),
                         "dataDir" to dataDir.absolutePath,
                         "recvDir" to recvDir.absolutePath,
                         "publicDirLabel" to (if (hasCustomSaveDir && !customSaveLabel.isNullOrBlank()) customSaveLabel else "Download/hAshare"),
@@ -109,6 +112,17 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
                         "showReceiveLocation" to prefs.getBoolean(KEY_SHOW_RECEIVE_LOCATION, true)
                     )
                 )
+            }
+
+            "setIdleShutdownMinutes" -> {
+                val minutes = call.argument<Int>("minutes")
+                if (minutes == null || minutes !in listOf(0, 5, 10, 30, 60)) {
+                    result.error("INVALID_TIMEOUT", "不支持的闲置时长", null)
+                } else {
+                    getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit().putInt(KEY_IDLE_SHUTDOWN_MINUTES, minutes).apply()
+                    result.success(null)
+                }
             }
 
             "setThemeMode" -> {
@@ -207,19 +221,20 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
             "openReceiveLocation" -> {
                 val folder = call.argument<String>("folderUri")?.let(Uri::parse)
                     ?: configuredReceiveFolder()
-                val activity = ShareEngine.visibleActivity
-                result.success(activity != null && ReceiveLocation.open(activity, folder))
+                result.success(openReceiveLocation(folder))
             }
 
             "copyToClipboard" -> {
                 val text = call.argument<String>("text") ?: ""
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("hAshare", text))
+                cm.setPrimaryClip(ClipData.newPlainText(getString(R.string.app_name), text))
                 result.success(true)
             }
 
+            "canShowReceiveOverlay" -> result.success(Settings.canDrawOverlays(this))
+
             "showSystemNotification" -> {
-                val title = call.argument<String>("title") ?: "hAshare"
+                val title = call.argument<String>("title") ?: getString(R.string.app_name)
                 val body = call.argument<String>("body") ?: ""
                 val isError = call.argument<Boolean>("isError") ?: false
                 val path = call.argument<String>("path") ?: ""
@@ -237,13 +252,28 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
         return true
     }
 
+    private fun resolveDeviceKind(): String {
+        val config = resources.configuration
+        if ((config.uiMode and Configuration.UI_MODE_TYPE_MASK) != Configuration.UI_MODE_TYPE_NORMAL) {
+            return "android"
+        }
+        val telephony = getSystemService(TelephonyManager::class.java)
+        val voiceCapable = runCatching { telephony?.isVoiceCapable == true }.getOrDefault(false)
+        return when {
+            voiceCapable -> "phone"
+            config.smallestScreenWidthDp >= 600 -> "tablet"
+            config.smallestScreenWidthDp > 0 -> "phone"
+            else -> "android"
+        }
+    }
+
     private fun resolveDeviceName(): String {
         val candidates = listOf(
             runCatching { Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME) }.getOrNull(),
             runCatching { Settings.Secure.getString(contentResolver, "bluetooth_name") }.getOrNull(),
             Build.MODEL
         )
-        return candidates.firstOrNull { !it.isNullOrBlank() }?.trim() ?: "hAshare Android"
+        return candidates.firstOrNull { !it.isNullOrBlank() }?.trim() ?: "HiShare Android"
     }
 
     private fun prefixToMask(prefixLength: Short): String {
@@ -487,6 +517,47 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
         }.getOrElse { defaultReceiveFolder() }
     }
 
+    private fun honorReceiveLocationIntent(folder: Uri): Intent? {
+        if (folder.authority != "com.android.externalstorage.documents") return null
+        val documentId = runCatching { DocumentsContract.getDocumentId(folder) }.getOrNull()
+            ?: return null
+        if (!documentId.startsWith("primary:")) return null
+        val directory = File(Environment.getExternalStorageDirectory(), documentId.removePrefix("primary:"))
+        return Intent(Intent.ACTION_VIEW).apply {
+            type = "filemanager.dir/*"
+            setPackage("com.hihonor.filemanager")
+            putExtra("curr_dir", directory.absolutePath)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+
+    fun openReceiveLocation(folder: Uri): Boolean {
+        val context = ShareEngine.visibleActivity ?: this
+        return receiveLocationIntents(folder).any { intent ->
+            runCatching { context.startActivity(intent) }.isSuccess
+        }
+    }
+
+    private fun receiveLocationIntents(
+        folder: Uri,
+        preferDocumentPicker: Boolean = false
+    ): List<Intent> {
+        val directory = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(folder, DocumentsContract.Document.MIME_TYPE_DIR)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (DocumentsContract.isTreeUri(folder)) addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val documentPicker = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(DocumentsContract.EXTRA_INITIAL_URI, folder)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val fallback = if (preferDocumentPicker) listOf(documentPicker, directory)
+        else listOf(directory, documentPicker)
+        return listOfNotNull(honorReceiveLocationIntent(folder)) + fallback
+    }
+
     private fun exportFilesToDownloads(paths: List<String>): List<Map<String, String>?> {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val customTreeStr = prefs.getString(KEY_CUSTOM_SAVE_TREE_URI, null)
@@ -569,24 +640,15 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
             }
     }.getOrNull()
 
-    fun showConfirmation(title: String, body: String, timeoutMs: Long) {
-        postTransferNotification(title, body, false, "", CONFIRMATION_NOTIFICATION_ID, timeoutMs)
-    }
-
-    fun clearConfirmation() {
-        getSystemService(NotificationManager::class.java).cancel(CONFIRMATION_NOTIFICATION_ID)
-    }
-
     fun postTransferNotification(
         title: String,
         body: String,
         isError: Boolean,
         path: String,
-        notifId: Int = transferNotifCounter.incrementAndGet(),
-        timeoutMs: Long = 0,
         receiveFolder: Uri? = null
     ) {
         try {
+            val notifId = transferNotifCounter.incrementAndGet()
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val channel = NotificationChannel(
                 TRANSFER_NOTIF_CHANNEL_ID,
@@ -599,9 +661,11 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
             }
             manager.createNotificationChannel(channel)
 
-            val folderIntent = receiveFolder?.let { ReceiveLocationActivity.intentFor(this, it) }
-            var tapIntent: Intent? = receiveFolder?.let(ReceiveLocation::picker)
-                ?.takeIf { it.resolveActivity(packageManager) != null } ?: folderIntent
+            val folderIntent = receiveFolder?.let { folder ->
+                receiveLocationIntents(folder, preferDocumentPicker = true)
+                    .firstOrNull { it.resolveActivity(packageManager) != null }
+            }
+            var tapIntent: Intent? = folderIntent
             if (tapIntent == null && path.isNotBlank()) {
                 val file = File(path)
                 if (file.exists() && file.isFile) {
@@ -627,22 +691,16 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
             )
 
             val builder = Notification.Builder(this, TRANSFER_NOTIF_CHANNEL_ID)
-                .setContentTitle(if (title.isBlank()) "hAshare" else title)
+                .setContentTitle(if (title.isBlank()) getString(R.string.app_name) else title)
                 .setContentText(body)
                 .setStyle(Notification.BigTextStyle().bigText(body))
                 .setSmallIcon(R.drawable.ic_qs_hashare)
                 .setCategory(if (isError) Notification.CATEGORY_ERROR else Notification.CATEGORY_STATUS)
                 .setAutoCancel(true)
                 .setContentIntent(pendingIntent)
-            if (timeoutMs > 0) builder.setTimeoutAfter(timeoutMs)
-            if (folderIntent != null && getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                    .getBoolean(KEY_SHOW_RECEIVE_LOCATION, true)) {
-                val openFolder = PendingIntent.getActivity(
-                    this, notifId.inv(), folderIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
+            if (folderIntent != null) {
                 builder.addAction(
-                    Notification.Action.Builder(null, "打开保存位置", openFolder).build()
+                    Notification.Action.Builder(null, "打开保存位置", pendingIntent).build()
                 )
             }
 

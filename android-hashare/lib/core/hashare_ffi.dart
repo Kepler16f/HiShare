@@ -64,11 +64,17 @@ class HaShareFfi {
   late final _InitDart _init;
   late final _StrArgDart _setNics;
   late final _StrArgDart _setDeviceName;
+  late final _StrArgDart _setDeviceKind = _lib
+      .lookupFunction<_StrArgNative, _StrArgDart>('hashare_set_device_kind');
   late final _StrArgDart _setDestDir;
   late final _IntArgDart _setAutoAccept;
   late final _U16ArgDart _setUdpPort;
   late final _U16ArgDart _startService;
   late final _NoArgDart _stopService;
+  late final _NoArgDart _resetIdleClock = _lib
+      .lookupFunction<_NoArgNative, _NoArgDart>('hashare_reset_idle_clock');
+  late final _IntArgDart _stopIfIdle = _lib
+      .lookupFunction<_IntArgNative, _IntArgDart>('hashare_stop_if_idle');
   late final _NoArgDart _triggerScan;
   late final _IntArgDart _setCampusMode;
   late final _StrArgDart _probeIp;
@@ -188,6 +194,15 @@ class HaShareFfi {
     }
   }
 
+  int setDeviceKind(String kind) {
+    final value = kind.toNativeUtf8(allocator: calloc);
+    try {
+      return _setDeviceKind(value);
+    } finally {
+      calloc.free(value);
+    }
+  }
+
   int setDeviceName(String name) {
     final p = name.toNativeUtf8();
     try {
@@ -213,6 +228,10 @@ class HaShareFfi {
   int startService({int port = 5684}) => _startService(port);
 
   int stopService() => _stopService();
+
+  void resetIdleClock() => _resetIdleClock();
+
+  bool stopIfIdle(int minutes) => _stopIfIdle(minutes) == 1;
 
   int triggerScan() => _triggerScan();
 

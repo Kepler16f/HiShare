@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.Settings
 import android.webkit.MimeTypeMap
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -53,6 +54,7 @@ class MainActivity : FlutterActivity() {
     private var activeDownloadId: Long = -1L
     private var activeDownloadFile: File? = null
     private var downloadReceiverRegistered = false
+    private var startSharingOnResume = false
 
     private val downloadCompleteReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -82,6 +84,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        startSharingOnResume = savedInstanceState == null && startsSharing(intent)
         handleIncomingIntent(intent)
         if (getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(KEY_CAMPUS_MODE, false)) {
             requestWifiP2pPermissionIfNeeded()
@@ -116,8 +119,22 @@ class MainActivity : FlutterActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (startsSharing(intent)) {
+            if (ShareEngine.visibleActivity === this) {
+                ShareForegroundService.requestStart(this)
+            } else {
+                startSharingOnResume = true
+            }
+        }
         handleIncomingIntent(intent)
     }
+
+    private fun startsSharing(intent: Intent): Boolean =
+        isShareIntent(intent) ||
+            (intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_LAUNCHER))
+
+    private fun isShareIntent(intent: Intent): Boolean =
+        intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE
 
     override fun provideFlutterEngine(context: Context): FlutterEngine = ShareEngine.get(context)
 
@@ -128,6 +145,14 @@ class MainActivity : FlutterActivity() {
         methodChannel = ShareEngine.channel
         ShareEngine.attach(this, MethodChannel.MethodCallHandler { call, result ->
             when (call.method) {
+                "openReceiveOverlaySettings" -> {
+                    val intent = Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName")
+                    )
+                    result.success(runCatching { startActivity(intent) }.isSuccess)
+                }
+
                 "pickSaveDirectory" -> {
                     if (pendingDirResult != null) {
                         result.error("BUSY", "目录选择器已打开", null)
@@ -162,7 +187,7 @@ class MainActivity : FlutterActivity() {
                             try {
                                 sbm.requestAddTileService(
                                     ComponentName(this, ShareTileService::class.java),
-                                    "hAshare",
+                                    getString(R.string.app_name),
                                     Icon.createWithResource(this, R.drawable.ic_qs_hashare),
                                     mainExecutor
                                 ) { code ->
@@ -228,7 +253,8 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         ShareEngine.setActivityVisible(this, true)
-        ShareForegroundService.startForActivity(this)
+        ShareForegroundService.startForActivity(this, startSharingOnResume)
+        startSharingOnResume = false
     }
 
     override fun onPause() {
@@ -320,7 +346,7 @@ class MainActivity : FlutterActivity() {
 
             val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
             val req = DownloadManager.Request(Uri.parse(url)).apply {
-                setTitle("正在下载 hAshare 更新")
+                setTitle("正在下载 HiShare 更新")
                 setDescription(fileName)
                 setMimeType("application/vnd.android.package-archive")
                 setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
@@ -523,8 +549,7 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        if (intent == null ||
-            (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE)) return
+        if (intent == null || !isShareIntent(intent)) return
         val uris = linkedSetOf<Uri>()
         runCatching {
             if (intent.action == Intent.ACTION_SEND_MULTIPLE) {

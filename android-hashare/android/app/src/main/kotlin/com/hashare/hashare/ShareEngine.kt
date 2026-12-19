@@ -1,6 +1,8 @@
 package com.hashare.hashare
 
 import android.content.Context
+import android.net.Uri
+import android.widget.Toast
 import android.os.SystemClock
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.dart.DartExecutor
@@ -29,13 +31,17 @@ internal object ShareEngine {
     private var coreEnabled = false
     private var requestId = 0
 
-    private data class Confirmation(val title: String, val body: String, val deadline: Long)
-    private var pendingConfirmation: Confirmation? = null
+    private lateinit var confirmationOverlay: ReceiveConfirmationOverlay
+    private var receivePanel: ReceivePanelState? = null
+    private var answeredConfirmationId: Long? = null
 
     fun get(context: Context): FlutterEngine {
         engine?.let { return it }
         val app = context.applicationContext
         platform = SharePlatform(app)
+        confirmationOverlay = ReceiveConfirmationOverlay(
+            app, ::respondToConfirmation, ::openReceivedFolder, ::closeReceivePanel
+        )
         return FlutterEngine(app).also { created ->
             engine = created
             channel = MethodChannel(created.dartExecutor.binaryMessenger, CHANNEL)
@@ -64,7 +70,7 @@ internal object ShareEngine {
         } else {
             return
         }
-        updateConfirmationNotification()
+        updateConfirmationOverlay()
     }
 
     fun beginSharedImport() {
@@ -90,6 +96,11 @@ internal object ShareEngine {
     fun setCoreEnabled(enabled: Boolean) {
         if (coreEnabled == enabled) return
         coreEnabled = enabled
+        if (!enabled) {
+            receivePanel = null
+            answeredConfirmationId = null
+            updateConfirmationOverlay()
+        }
         requestId++
         if (coreReady) notifyCore()
     }
@@ -107,8 +118,12 @@ internal object ShareEngine {
             }
             "requestShareService" -> {
                 val enabled = call.argument<Boolean>("enabled") == true
-                result.success(if (enabled) ShareForegroundService.requestStart(platform)
-                    else ShareForegroundService.requestStop(platform))
+                val expectedId = call.argument<Int>("expectedRequestId")
+                result.success(when {
+                    expectedId != null && expectedId != requestId -> false
+                    enabled -> ShareForegroundService.requestStart(platform)
+                    else -> ShareForegroundService.requestStop(platform)
+                })
             }
             "reportShareService" -> {
                 if (call.argument<Int>("id") == requestId) {
@@ -127,13 +142,36 @@ internal object ShareEngine {
                 pendingSharedPaths.clear()
                 pendingShareFailures = 0
             }
-            "updatePendingConfirmation" -> {
-                val title = call.argument<String>("title")
-                pendingConfirmation = title?.let {
-                    val remainingMs = (call.argument<Int>("remainingSecs") ?: 0) * 1000L
-                    Confirmation(it, call.argument<String>("body").orEmpty(), SystemClock.elapsedRealtime() + remainingMs)
+            "updateReceivePanel" -> {
+                val id = call.argument<Number>("id")?.toLong()
+                val phase = call.argument<String>("phase")
+                val previous = receivePanel
+                receivePanel = if (coreEnabled && id != null && phase != null) {
+                    val deadline = if (phase == "confirm") {
+                        if (previous?.id == id && previous.phase == phase) {
+                            previous.deadline
+                        } else {
+                            val remaining = (call.argument<Int>("remainingSecs") ?: 0) * 1000L
+                            SystemClock.elapsedRealtime() + remaining
+                        }
+                    } else {
+                        null
+                    }
+                    ReceivePanelState(
+                        id = id,
+                        phase = phase,
+                        title = call.argument<String>("title").orEmpty(),
+                        subtitle = call.argument<String>("subtitle").orEmpty(),
+                        info = call.argument<String>("info").orEmpty(),
+                        size = call.argument<String>("size").orEmpty(),
+                        progress = call.argument<Int>("progress"),
+                        deadline = deadline,
+                        folderUri = call.argument<String>("folderUri")
+                    )
+                } else {
+                    null
                 }
-                updateConfirmationNotification()
+                updateConfirmationOverlay()
                 result.success(null)
             }
             else -> if (!platform.handleMethod(call, result)) {
@@ -143,13 +181,39 @@ internal object ShareEngine {
         }
     }
 
-    private fun updateConfirmationNotification() {
-        val pending = pendingConfirmation
-        val remaining = pending?.deadline?.minus(SystemClock.elapsedRealtime()) ?: 0
-        if (pending != null && remaining > 0 && visibleActivity == null) {
-            platform.showConfirmation(pending.title, pending.body, remaining)
+    private fun respondToConfirmation(id: Long, accept: Boolean) {
+        val pending = receivePanel ?: return
+        if (pending.id != id || pending.phase != "confirm" || answeredConfirmationId == id ||
+            (pending.deadline ?: 0) <= SystemClock.elapsedRealtime()
+        ) return
+        answeredConfirmationId = id
+        channel.invokeMethod("onConfirmationResponse", mapOf("id" to id, "accept" to accept))
+    }
+
+    private fun openReceivedFolder(id: Long) {
+        val panel = receivePanel ?: return
+        val folder = panel.folderUri ?: return
+        if (panel.id != id || panel.phase != "finished") return
+        if (platform.openReceiveLocation(Uri.parse(folder))) {
+            closeReceivePanel(id)
         } else {
-            platform.clearConfirmation()
+            Toast.makeText(platform, "无法在文件管理器中打开保存位置", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun closeReceivePanel(id: Long) {
+        if (receivePanel?.id != id || receivePanel?.phase != "finished") return
+        receivePanel = null
+        updateConfirmationOverlay()
+        channel.invokeMethod("onReceivePanelClosed", id)
+    }
+
+    private fun updateConfirmationOverlay() {
+        val panel = receivePanel
+        if (panel != null) {
+            confirmationOverlay.show(panel)
+        } else {
+            confirmationOverlay.dismiss()
         }
     }
 

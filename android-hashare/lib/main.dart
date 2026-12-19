@@ -219,11 +219,18 @@ class _HaShareAppState extends State<HaShareApp> {
     return LiquidGlassScope(
       mode: _glassMode,
       child: MaterialApp(
-        title: 'hAshare',
+        title: 'HiShare',
         debugShowCheckedModeBanner: false,
         themeMode: _themeMode,
         theme: _lightTheme,
         darkTheme: _darkTheme,
+        builder: Platform.isAndroid
+            ? (context, child) => Listener(
+                onPointerDown: (_) => _controller.noteUserActivity(),
+                onPointerUp: (_) => _controller.noteUserActivity(),
+                child: child,
+              )
+            : null,
         home: HomeShell(controller: _controller),
       ),
     );
@@ -282,6 +289,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      _controller.noteUserActivity();
+      _controller.refreshReceiveOverlayPermission();
       _onStateChanged();
       _controller.refreshLanInterfaces();
       if (_controller.snapshot.running) {
@@ -290,13 +299,12 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
   }
 
-  void _showBanner(String msg, bool isError, {SnackBarAction? action}) {
+  void _showBanner(String msg, bool isError) {
     if (!mounted) return;
     final cs = Theme.of(context).colorScheme;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         behavior: SnackBarBehavior.floating,
-        action: action,
         backgroundColor: isError ? cs.errorContainer : null,
         content: Text(
           msg,
@@ -306,24 +314,15 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     );
   }
 
-  void _onEventToast(CoreEvent ev, String? receiveFolderUri) {
-    if (Platform.isAndroid &&
-        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+  void _onEventToast(CoreEvent ev) {
+    if (!mounted ||
+        (Platform.isAndroid &&
+            (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+                (_controller.showReceiveLocation &&
+                    (ev.kind == 'recv_ok' || ev.kind == 'recv_err'))))) {
       return;
     }
-    final isErr = ev.kind.endsWith('_err');
-    _showBanner(
-      '${ev.title}：${ev.body}',
-      isErr,
-      action: receiveFolderUri == null
-          ? null
-          : SnackBarAction(
-              label: '打开保存位置',
-              onPressed: () => _controller.openAndroidReceiveLocation(
-                receiveFolderUri,
-              ),
-            ),
-    );
+    _showBanner('${ev.title}：${ev.body}', ev.kind.endsWith('_err'));
   }
 
   Future<void> _showUpdateDialog(UpdateCheckResult update) async {
@@ -343,8 +342,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
     if (canShowUi) _controller.scheduleAutomaticUpdateCheck();
     final pending = _controller.snapshot.pendingConfirm;
-    if (pending != null &&
-        canShowUi &&
+    if (!Platform.isAndroid &&
+        pending != null &&
         _shownConfirmId != pending.id &&
         !_confirmSheetOpen) {
       _shownConfirmId = pending.id;
@@ -353,11 +352,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         NativeBridge.bringToFront();
       }
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || _controller.snapshot.pendingConfirm?.id != pending.id) {
-          return;
-        }
-        if (Platform.isAndroid &&
-            WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+        if (!mounted) return;
+        if (_controller.snapshot.pendingConfirm?.id != pending.id) {
           _confirmSheetOpen = false;
           _shownConfirmId = null;
           return;
@@ -584,7 +580,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       _lastWindowDark = isDark;
       NativeBridge.setWindowDarkMode(isDark);
     }
-    final titles = ['hAshare', '传输记录', '设置'];
+    final titles = ['HiShare', '传输记录', '设置'];
 
     final content = !_controller.initialized
         ? const Center(child: CircularProgressIndicator())

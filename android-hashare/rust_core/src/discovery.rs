@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use rand::RngCore;
@@ -22,6 +23,35 @@ pub fn take_scan_request() -> bool {
 }
 pub const SHARE_CAPABILITY_BIT: u64 = 256;
 
+const DEVICE_TYPE_UNKNOWN: u8 = 0;
+const DEVICE_TYPE_PC: u8 = 12;
+const DEVICE_TYPE_PHONE: u8 = 14;
+const DEVICE_TYPE_TABLET: u8 = 17;
+
+static DEVICE_TYPE: AtomicU8 = AtomicU8::new(DEVICE_TYPE_PC);
+
+fn device_type_for_kind(kind: &str) -> Option<u8> {
+    match kind {
+        "phone" => Some(DEVICE_TYPE_PHONE),
+        "tablet" => Some(DEVICE_TYPE_TABLET),
+        "android" => Some(DEVICE_TYPE_UNKNOWN),
+        _ => None,
+    }
+}
+
+pub(crate) fn set_device_kind(kind: &str) -> bool {
+    let Some(device_type) = device_type_for_kind(kind) else { return false };
+    DEVICE_TYPE.store(device_type, Ordering::Relaxed);
+    true
+}
+
+fn finish_discovery_json(json: &mut String, device_type: u8) {
+    if device_type == DEVICE_TYPE_UNKNOWN {
+        json.push_str(r#","hishareDeviceKind":"android""#);
+    }
+    json.push('}');
+}
+
 #[derive(Debug, Clone)]
 pub struct Peer {
     pub id: String,
@@ -43,6 +73,7 @@ pub fn is_discovery_packet(data: &[u8]) -> bool {
 pub fn discovery_beacon(local_ip: &str, port: u16, identity: &str, name: &str, discovering: bool) -> Vec<u8> {
 
     let seq_no = (rand::random::<u16>()) as u32;
+    let device_type = DEVICE_TYPE.load(Ordering::Relaxed);
     let device_id = format!(r#"{{"UDID":"{identity}"}}"#);
     let mode = if discovering { 1 } else { 10 };
 
@@ -55,7 +86,7 @@ pub fn discovery_beacon(local_ip: &str, port: u16, identity: &str, name: &str, d
             ),
             json_string(&device_id),
             json_string(crate::clip_chars(name, 60)),
-            DEVICE_TYPE_PC,
+            device_type,
             mode,
             port,
             summary_hex(identity),
@@ -72,7 +103,7 @@ pub fn discovery_beacon(local_ip: &str, port: u16, identity: &str, name: &str, d
             ),
             json_string(&device_id),
             json_string(crate::clip_chars(name, 60)),
-            DEVICE_TYPE_PC,
+            device_type,
             mode,
             port,
             local_ip,
@@ -80,7 +111,7 @@ pub fn discovery_beacon(local_ip: &str, port: u16, identity: &str, name: &str, d
             seq_no
         )
     };
-    json.push('}');
+    finish_discovery_json(&mut json, device_type);
 
     let mut out = Vec::with_capacity(32 + json.len());
     if discovering {
@@ -100,27 +131,29 @@ pub fn discovery_beacon(local_ip: &str, port: u16, identity: &str, name: &str, d
         out.push(0xFF);
     }
     out.extend_from_slice(json.as_bytes());
-    crate::trace::discovery_build(local_ip, port, name, DEVICE_TYPE_PC);
+    crate::trace::discovery_build(local_ip, port, name, u32::from(device_type));
     out
 }
 
 /// Builds a goodbye discovery packet signaling that local sharing has been turned off.
 pub fn discovery_goodbye(local_ip: &str, port: u16, identity: &str, name: &str) -> Vec<u8> {
     let seq_no = (rand::random::<u16>()) as u32;
+    let device_type = DEVICE_TYPE.load(Ordering::Relaxed);
     let device_id = format!(r#"{{"UDID":"{identity}"}}"#);
-    let json = format!(
+    let mut json = format!(
         concat!(
             r#"{{"deviceId":{},"devicename":{},"type":{},"hicomversion":"","mode":10,"#,
             r#""deviceHash":"","serviceData":"port:{},","extendServiceData":"osType:2,nbVer:9,shareOff:1","#,
-            r#""wlanIp":"{}","capabilityBitmap":[0],"bType":5,"seqNo":{}}}"#
+            r#""wlanIp":"{}","capabilityBitmap":[0],"bType":5,"seqNo":{}"#
         ),
         json_string(&device_id),
         json_string(crate::clip_chars(name, 60)),
-        DEVICE_TYPE_PC,
+        device_type,
         port,
         local_ip,
         seq_no
     );
+    finish_discovery_json(&mut json, device_type);
 
     let mut out = Vec::with_capacity(32 + json.len());
     let mut token = [0u8; 4];
@@ -150,8 +183,9 @@ pub fn advertisement_query_harmony(local_ip: &str, port: u16, identity: &str, na
     let mut token = [0u8; 4];
     rand::rngs::OsRng.fill_bytes(&mut token);
     let seq_no = (rand::random::<u16>()) as u32;
+    let device_type = DEVICE_TYPE.load(Ordering::Relaxed);
     let device_id = format!(r#"{{"UDID":"{identity}"}}"#);
-    let json = format!(
+    let mut json = format!(
         concat!(
             r#"{{"deviceId":{},"devicename":{},"type":{},"hicomversion":"","mode":1,"#,
             r#""deviceHash":"","serviceData":"port:{},","extendServiceData":"osType:2,nbVer:9,rssi:-58,abl:8","#,
@@ -160,13 +194,14 @@ pub fn advertisement_query_harmony(local_ip: &str, port: u16, identity: &str, na
         ),
         json_string(&device_id),
         json_string(crate::clip_chars(name, 60)),
-        DEVICE_TYPE_PC,
+        device_type,
         port,
         local_ip,
         CAPABILITY_BITS,
         seq_no,
         local_ip
-    ) + "}";
+    );
+    finish_discovery_json(&mut json, device_type);
 
     let mut out = Vec::with_capacity(32 + json.len());
     out.extend_from_slice(&[0x42, 0x02]);
@@ -188,7 +223,6 @@ fn summary_hex(identity: &str) -> String {
 
 const CAPABILITY_BITS: u64 = 455;
 
-const DEVICE_TYPE_PC: u32 = 12;
 
 fn json_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
@@ -328,12 +362,7 @@ pub fn parse_discovery_beacon(
     }
     let first_cap = caps[0].as_u64().unwrap_or(0);
 
-    let kind = match obj.get("type").and_then(|v| v.as_u64()) {
-        Some(12) => "computer",
-        Some(14) => "phone",
-        Some(17) => "tablet",
-        _ => "unknown",
-    };
+    let kind = discovery_kind(obj);
 
     let extend = obj
         .get("extendServiceData")
@@ -376,6 +405,24 @@ pub fn parse_discovery_beacon(
     let message_id = [data[2], data[3]];
     crate::trace::discovery_rx(&peer);
     Ok((peer, confirmable, message_id))
+}
+
+fn discovery_kind(obj: &serde_json::Map<String, Value>) -> &'static str {
+    match obj.get("hishareDeviceKind").and_then(Value::as_str) {
+        Some("phone") => return "phone",
+        Some("tablet") => return "tablet",
+        Some("android") => return "android",
+        _ => {}
+    }
+    let has_android_id = obj.get("hishareAndroidId").and_then(Value::as_str)
+        .is_some_and(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    match obj.get("type").and_then(Value::as_u64) {
+        Some(value) if value == u64::from(DEVICE_TYPE_PHONE) => "phone",
+        Some(value) if value == u64::from(DEVICE_TYPE_TABLET) => "tablet",
+        _ if has_android_id => "android",
+        Some(value) if value == u64::from(DEVICE_TYPE_PC) => "computer",
+        _ => "unknown",
+    }
 }
 
 fn unicast_target(target: &str) -> Result<Ipv4Addr> {
@@ -669,6 +716,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn advertised_type_matches_the_device_kind() {
+        for (kind, wire_type) in [("phone", 14), ("tablet", 17), ("android", 0)] {
+            let code = device_type_for_kind(kind).unwrap();
+            let mut json = format!(r#"{{"type":{code}"#);
+            finish_discovery_json(&mut json, code);
+            let payload: Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(payload["type"], wire_type);
+            assert_eq!(discovery_kind(payload.as_object().unwrap()), kind);
+            assert_eq!(payload.get("hishareDeviceKind").is_some(), kind == "android");
+        }
+    }
+
+    #[test]
     fn keepalive_packet_is_not_discovery() {
 
         assert!(!is_discovery_packet(&[0x60, 0x00, 0xF5, 0x8E]));
@@ -749,6 +809,38 @@ mod tests {
             let got = parse_discovery_beacon(&pkt, ip, &lans());
             assert!(got.is_ok(), "{ip} 应当被接受：{got:?}");
         }
+    }
+
+    #[test]
+    fn parser_uses_advertised_device_kind_before_the_legacy_wire_type() {
+        let host = "192.168.123.7";
+        let packet = discovery_beacon(host, 41234, "AABB", "Office desktop", true);
+        let marker = packet.iter().rposition(|byte| *byte == 0xff).unwrap();
+        let mut payload: Value = serde_json::from_slice(&packet[marker + 1..]).unwrap();
+        let mut classify = |wire_type, kind: Option<&str>, android_id: Option<&str>| {
+            payload["type"] = Value::from(wire_type);
+            let obj = payload.as_object_mut().unwrap();
+            obj.remove("hishareDeviceKind");
+            obj.remove("hishareAndroidId");
+            if let Some(kind) = kind {
+                obj.insert("hishareDeviceKind".into(), Value::from(kind));
+            }
+            if let Some(id) = android_id {
+                obj.insert("hishareAndroidId".into(), Value::from(id));
+            }
+            let mut beacon = packet[..=marker].to_vec();
+            beacon.extend(serde_json::to_vec(&payload).unwrap());
+            parse_discovery_beacon(&beacon, host, &lans()).unwrap().0.kind
+        };
+        for kind in ["phone", "tablet", "android"] {
+            assert_eq!(classify(12, Some(kind), None), kind);
+        }
+        assert_eq!(classify(12, None, Some(&"a1".repeat(32))), "android");
+        assert_eq!(classify(12, Some("unrecognized"), Some("invalid")), "computer");
+        assert_eq!(classify(12, None, None), "computer");
+        assert_eq!(classify(14, None, None), "phone");
+        assert_eq!(classify(17, None, None), "tablet");
+        assert_eq!(classify(99, None, None), "unknown");
     }
 
     #[test]
