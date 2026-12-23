@@ -91,8 +91,8 @@ fn tune_keepalive(stream: &TcpStream) {
 
         let ka = tcp_keepalive {
             onoff: 1,
-            keepalivetime: 30_000,
-            keepaliveinterval: 5_000,
+            keepalivetime: 15_000,
+            keepaliveinterval: 3_000,
         };
         let mut returned: u32 = 0;
         WSAIoctl(
@@ -214,6 +214,12 @@ impl Channel {
         self.stream.local_addr().ok().map(|a| a.ip().to_string())
     }
 
+    pub(crate) fn route_description(&self) -> String {
+        let local = self.stream.local_addr().map(|a| a.to_string()).unwrap_or_default();
+        let remote = self.stream.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| self.peer.clone());
+        format!("{} {local} → {remote}", self.label)
+    }
+
     pub fn try_clone_stream(&self) -> std::io::Result<TcpStream> {
         self.stream.try_clone()
     }
@@ -275,7 +281,8 @@ impl Channel {
                         WRITE_TIMEOUT.as_secs()
                     )
                 } else {
-                    format!("发送失败：{}", friendly_io(&e))
+                    let code = e.raw_os_error().map(|n| format!("，系统错误 {n}")).unwrap_or_default();
+                    format!("发送失败：{}（{}{code}）", friendly_io(&e), self.route_description())
                 }))
             }
         }

@@ -347,13 +347,16 @@ class HaShareFfi {
 
   int sendFiles({
     String? pin,
+    String? recipientId,
     required String host,
     required int port,
     required List<String> paths,
   }) {
     final pHost = host.toNativeUtf8();
     final pPaths = jsonEncode(
-      pin == null ? paths : {'paths': paths, 'pin': pin},
+      pin == null && recipientId == null
+          ? paths
+          : {'paths': paths, 'pin': ?pin, 'recipient_id': ?recipientId},
     ).toNativeUtf8();
     try {
       return _sendFiles(pHost, port, pPaths);

@@ -443,6 +443,7 @@ class _TransferPageState extends State<TransferPage>
     final err = await widget.controller.sendToPeer(
       host: peer.host,
       port: peer.port,
+      recipientId: peer.id,
     );
     if (err != null && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
@@ -579,6 +580,7 @@ class _TransferPageState extends State<TransferPage>
       host: host,
       port: port,
       fingerprint: widget.controller.paired[dev.id]?.key,
+      recipientId: dev.id.isEmpty ? live?.id : dev.id,
     );
     if (err != null && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));

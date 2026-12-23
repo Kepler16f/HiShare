@@ -367,23 +367,16 @@ fn tcp_lan_interface(
     target: Ipv4Addr,
     preferred: Option<Ipv4Addr>,
 ) -> Option<WinNicEntry> {
-    let matching = entries
-        .iter()
-        .filter(|entry| entry.if_index != 0 && entry.nic.contains(target))
-        .min_by_key(|entry| {
-            (
-                std::cmp::Reverse(u32::from(entry.nic.mask).count_ones()),
-                Some(entry.nic.ip) != preferred,
-            )
-        });
-    matching
-        .or_else(|| {
-            entries.iter().find(|entry| entry.if_index != 0 && Some(entry.nic.ip) == preferred)
-        })
-        .or_else(|| {
-            entries.iter().find(|entry| entry.if_index != 0 && same_campus_class(entry.nic.ip, target))
-        })
-        .or_else(|| entries.iter().find(|entry| entry.if_index != 0))
+    // Once the control socket has established a working source, do not
+    // migrate the byte/file channels to another adapter with a narrower mask.
+    if let Some(source) = preferred {
+        return entries.iter().find(|e| e.if_index != 0 && e.nic.ip == source).copied();
+    }
+    entries.iter()
+        .filter(|e| e.if_index != 0 && e.nic.contains(target))
+        .min_by_key(|e| std::cmp::Reverse(u32::from(e.nic.mask).count_ones()))
+        .or_else(|| entries.iter().find(|e| e.if_index != 0 && same_campus_class(e.nic.ip, target)))
+        .or_else(|| entries.iter().find(|e| e.if_index != 0))
         .copied()
 }
 
@@ -398,7 +391,12 @@ pub fn connect_tcp_bypass_vpn(
     if dst_ip.is_loopback() || !is_private_lan(dst_ip) {
         return None;
     }
-    let entry = tcp_lan_interface(&windows_nic_entries(), dst_ip, preferred)?;
+    let Some(entry) = tcp_lan_interface(&windows_nic_entries(), dst_ip, preferred) else {
+        // No silent VPN/default-route fallback when a pinned source vanishes.
+        return preferred.map(|_| Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable, "局域网接口已更改，请重新连接",
+        )));
+    };
     Some(connect_tcp_on_interface(target, timeout, entry))
 }
 
@@ -656,16 +654,26 @@ pub fn wifi_ssid() -> String {
     String::new()
 }
 
-pub fn is_cross_subnet(local: &str, peer_ip: &str) -> bool {
-    let (Ok(loc), Ok(peer)) = (local.parse::<Ipv4Addr>(), peer_ip.parse::<Ipv4Addr>()) else {
-        return false;
-    };
+fn is_cross_subnet_with_nics(loc: Ipv4Addr, peer: Ipv4Addr, nics: &[Nic]) -> bool {
     if loc.is_loopback() || peer.is_loopback() || loc.is_unspecified() {
         return false;
+    }
+    if let Some(nic) = nics.iter().find(|n| n.ip == loc) {
+        return !nic.contains(peer);
+    }
+    if let Some(nic) = nics.iter().find(|n| n.contains(loc)) {
+        return !nic.contains(peer);
     }
     let lo = loc.octets();
     let po = peer.octets();
     !(lo[0] == po[0] && lo[1] == po[1] && lo[2] == po[2])
+}
+
+pub fn is_cross_subnet(local: &str, peer_ip: &str) -> bool {
+    let (Ok(loc), Ok(peer)) = (local.parse::<Ipv4Addr>(), peer_ip.parse::<Ipv4Addr>()) else {
+        return false;
+    };
+    is_cross_subnet_with_nics(loc, peer, &lans())
 }
 
 pub fn set_campus_mode(on: bool) {
@@ -792,7 +800,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn tcp_uses_the_best_matching_lan_and_prefers_the_control_interface_on_ties() {
+    fn tcp_selects_longest_prefix_then_keeps_the_control_interface() {
         let entry = |ip: &str, mask: &str, if_index| {
             let (addr, mask) = row(ip, mask);
             WinNicEntry { nic: nic_from_row(addr, mask).unwrap(), if_index }
@@ -804,7 +812,9 @@ mod tests {
         ];
         let target = Ipv4Addr::new(10, 2, 2, 40);
         let select = |preferred| tcp_lan_interface(&entries, target, preferred).unwrap().if_index;
-        assert_eq!(select(Some(entries[0].nic.ip)), 7);
+        assert_eq!(select(None), 7);
+        assert_eq!(select(Some(entries[0].nic.ip)), 3);
+        assert!(tcp_lan_interface(&entries[1..], target, Some(entries[0].nic.ip)).is_none());
         assert_eq!(select(Some(entries[2].nic.ip)), 9);
         let routed = Ipv4Addr::new(10, 31, 2, 40);
         assert_eq!(tcp_lan_interface(&entries[1..], routed, Some(entries[2].nic.ip)).unwrap().if_index, 9);
@@ -898,6 +908,54 @@ mod tests {
         assert!(is_virtual_hypervisor_adapter("vEthernet (WSL (Hyper-V firewall))", "Hyper-V Virtual Ethernet Adapter"));
         assert!(is_virtual_hypervisor_adapter("vEthernet (MuMuProVNet)", "Hyper-V Virtual Ethernet Adapter"));
         assert!(!is_virtual_hypervisor_adapter("WLAN", "Qualcomm WCN685x Wi-Fi 6E"));
+    }
+
+    #[test]
+    fn is_cross_subnet_uses_real_nic_mask_before_slash24_fallback() {
+        let (addr16, mask16) = row("10.194.30.152", "255.255.0.0");
+        let (addr24, mask24) = row("192.168.1.10", "255.255.255.0");
+        let list = nics_from_rows(&[(addr16, mask16), (addr24, mask24)]);
+
+        assert!(
+            !is_cross_subnet_with_nics(
+                Ipv4Addr::new(10, 194, 30, 152),
+                Ipv4Addr::new(10, 194, 129, 65),
+                &list,
+            ),
+            "same /16 campus subnet must not be misclassified as cross-subnet"
+        );
+        assert!(
+            is_cross_subnet_with_nics(
+                Ipv4Addr::new(10, 194, 30, 152),
+                Ipv4Addr::new(10, 195, 175, 141),
+                &list,
+            ),
+            "different /16 campus subnet must still be cross-subnet"
+        );
+        assert!(
+            !is_cross_subnet_with_nics(
+                Ipv4Addr::new(192, 168, 1, 10),
+                Ipv4Addr::new(192, 168, 1, 99),
+                &list,
+            ),
+            "same /24 subnet"
+        );
+        assert!(
+            is_cross_subnet_with_nics(
+                Ipv4Addr::new(192, 168, 1, 10),
+                Ipv4Addr::new(192, 168, 2, 99),
+                &list,
+            ),
+            "different /24 subnet"
+        );
+        assert!(
+            is_cross_subnet_with_nics(
+                Ipv4Addr::new(10, 194, 30, 152),
+                Ipv4Addr::new(10, 194, 129, 65),
+                &[],
+            ),
+            "without NIC metadata, fallback remains /24"
+        );
     }
 
     #[cfg(windows)]

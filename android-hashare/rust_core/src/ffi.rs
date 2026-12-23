@@ -394,6 +394,35 @@ fn foreign_peer(peer: &str) -> bool {
 }
 
 struct ActivePermit(Arc<AtomicUsize>);
+
+// Hold only during an actual connection attempt. Rediscovery before a send
+// or between attempts must still be able to resolve a changed peer address.
+#[cfg(windows)]
+static OUTBOUND: std::sync::LazyLock<Arc<AtomicUsize>> =
+    std::sync::LazyLock::new(|| Arc::new(AtomicUsize::new(0)));
+
+#[cfg(windows)]
+pub(crate) fn prioritize_outbound() -> impl Drop {
+    ActivePermit::acquire(&OUTBOUND)
+}
+
+fn defer_bulk_discovery() -> bool {
+    #[cfg(windows)]
+    { OUTBOUND.load(Ordering::Relaxed) > 0 }
+    #[cfg(not(windows))]
+    { false }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn outbound_priority_lasts_until_last_attempt_exits() {
+    let first = prioritize_outbound();
+    let second = prioritize_outbound();
+    drop(first);
+    assert!(defer_bulk_discovery());
+    drop(second);
+    assert!(!defer_bulk_discovery());
+}
 impl ActivePermit {
     fn acquire(counter: &Arc<AtomicUsize>) -> Self {
         counter.fetch_add(1, Ordering::Relaxed);
@@ -804,6 +833,21 @@ fn spawn_advertiser(identity: String, socket: discovery::DiscoverySocket) -> std
                     }
                 }
 
+                // Keep servicing incoming discovery packets above. Leave pending
+                // refresh requests intact until the sender releases the link.
+                if defer_bulk_discovery() && crate::net::campus_mode() {
+                    // Keep visibility without inviting a burst of replies.
+                    if last_broadcast.elapsed() >= Duration::from_secs(6) {
+                        for nic in &lans {
+                            let beacon = discovery::discovery_beacon(
+                                &nic.ip.to_string(), port, &identity, &name, true,
+                            );
+                            let _ = socket.send(nic.broadcast, &beacon);
+                        }
+                        last_broadcast = Instant::now();
+                    }
+                    continue;
+                }
                 let force = discovery::take_scan_request();
                 let do_sweep = eng.sweep_requested.swap(false, Ordering::SeqCst);
                 let followup_due = fast_followup_at
@@ -967,7 +1011,7 @@ fn spawn_advertiser(identity: String, socket: discovery::DiscoverySocket) -> std
 
                     // 3. When campus mode is enabled, run /24 unicast sweeps asynchronously on a
                     // separate thread so we NEVER block `socket.recv_batch()` on the discovery loop!
-                    if campus && (force || do_sweep) {
+                    if campus && (force || do_sweep || network_changed) {
                         if let Some(primary) = lans.first().copied() {
                             let oct = primary.ip.octets();
                             let mut subnets: Vec<[u8; 3]> = Vec::new();
@@ -1021,6 +1065,10 @@ fn spawn_advertiser(identity: String, socket: discovery::DiscoverySocket) -> std
                                                     continue;
                                                 }
                                                 for host_octet in 1u8..=254u8 {
+                                                    if defer_bulk_discovery() {
+                                                        eng.sweep_requested.store(true, Ordering::SeqCst);
+                                                        return;
+                                                    }
                                                     if !eng.running.load(Ordering::SeqCst)
                                                         || !crate::net::campus_mode()
                                                         || eng.is_subnet_dismissed(sub)
@@ -1841,6 +1889,12 @@ pub unsafe extern "C" fn hashare_start_deep_scan(prefix: *const c_char) -> i32 {
                     continue;
                 }
                 for host_octet in 1u8..=254u8 {
+                    while defer_bulk_discovery() && eng.running.load(Ordering::SeqCst)
+                        && !eng.deep_scan_cancel.load(Ordering::SeqCst)
+                        && crate::net::campus_mode()
+                    {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                     if !eng.running.load(Ordering::SeqCst)
                         || eng.deep_scan_cancel.load(Ordering::SeqCst)
                         || eng.is_subnet_dismissed(*sub)
@@ -1933,6 +1987,8 @@ pub unsafe extern "C" fn hashare_send_files(
         return -3;
     };
     let pin = val.get("pin").and_then(|p| p.as_str()).map(String::from);
+    let recipient = val.get("recipient_id").and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty()).map(String::from);
     let Some(arr) = val.get("paths").unwrap_or(&val).as_array() else {
         return -4;
     };
@@ -1960,13 +2016,12 @@ pub unsafe extern "C" fn hashare_send_files(
         .name("hashare-send".to_string())
         .spawn(move || {
             let eng = engine();
-            let _busy_peer = crate::peers::BusyHostGuard::new(&host_str);
             let target_name =
                 crate::peers::name_for_host(&host_str).unwrap_or_else(|| host_str.clone());
             crate::progress::set_target(&target_name);
             let log = |_line: &str| {};
-            let result = crate::outbound::transmit(
-                &host_str, initial_port, &paths, &display_name, &log, pin.as_deref(),
+            let result = crate::outbound::transmit_to(
+                &host_str, initial_port, &paths, &display_name, &log, pin.as_deref(), recipient.as_deref(),
             );
             match result {
                 Ok(report) => {

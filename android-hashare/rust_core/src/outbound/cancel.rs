@@ -108,17 +108,18 @@ pub(super) fn spawn_byte_watch(
     session_key: [u8; 32],
     stop: Arc<AtomicBool>,
     peer: Arc<PeerState>,
-) {
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || loop {
         if stop.load(Ordering::SeqCst) {
             break;
         }
         match transfer::try_read_bytes_frame(&mut chan, &bkey, Duration::from_millis(200)) {
             Ok(Some((_seq, plain))) => absorb_peer_frame(&plain, &session_key, &peer),
+            Ok(None) if chan.close_reason() == "eof" => break,
             Ok(None) => {}
             Err(_) => break,
         }
-    });
+    })
 }
 
 pub(super) fn wait_cancel_ack(fb: &PeerState) {
@@ -172,20 +173,53 @@ pub(super) fn send_sender_cancel(
         }
     }
 }
+
+/// Own both readers for exactly one send, including preview and file errors.
+pub(super) struct Watchers {
+    pub stop: Arc<AtomicBool>,
+    pub control: Option<std::thread::JoinHandle<()>>,
+    pub bytes: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Watchers {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        for reader in [self.control.take(), self.bytes.take()].into_iter().flatten() {
+            let _ = reader.join();
+        }
+    }
+}
+
+// File data travels on a different TCP stream. A transport keepalive carries
+// no application bytes, so idle control connections can still be dropped.
+// Reuse the empty channel acknowledgement already understood by the receiver.
+// Do not keep a stalled session alive indefinitely or interrupt a partial frame.
+pub(super) const CONTROL_INTERVAL: Duration = Duration::from_secs(20);
+
+fn send_empty_control(channel: &mut Channel, sequence: &mut u64) -> crate::Result<()> {
+    channel.transmit(&crate::frame_encode(0x15, *sequence, 0, &[])?)?;
+    *sequence = sequence.wrapping_add(1);
+    Ok(())
+}
+
 pub(super) fn spawn_control_watch(
     mut channel: Channel,
     key: [u8; 32],
     device_hash: Vec<u8>,
-    local: String,
+    net_info_ip: String,
+    logical_ip: String,
     start_sequence: u64,
     cancel: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     peer_closed: Arc<AtomicBool>,
     peer: Arc<PeerState>,
+    active_bytes: Option<(Arc<AtomicU64>, Duration)>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut sequence = start_sequence;
         let mut cancel_sent = false;
+        let mut last_control = Instant::now();
+        let mut last_bytes = 0;
         while !stop.load(Ordering::Relaxed) {
 
             if !cancel_sent && cancel.load(Ordering::Relaxed) {
@@ -193,8 +227,32 @@ pub(super) fn spawn_control_watch(
                 send_sender_cancel(&mut channel, &device_hash, &key, &mut sequence);
             }
             let wire_frame = match channel.try_read_frame(Duration::from_millis(100)) {
-                Ok(Some(f)) => f,
-                Ok(None) => continue,
+                Ok(Some(f)) => {
+                    last_control = Instant::now();
+                    f
+                }
+                Ok(None) if channel.close_reason() == "eof" => {
+                    peer_closed.store(true, Ordering::SeqCst);
+                    break;
+                }
+                Ok(None) => {
+                    if let Some((progress, interval)) = &active_bytes {
+                        let sent = progress.load(Ordering::Relaxed);
+                        if !cancel_sent && !stop.load(Ordering::Relaxed)
+                            && !cancel.load(Ordering::Relaxed) && sent > last_bytes
+                            && channel.buffered_len() == 0 && last_control.elapsed() >= *interval
+                        {
+                            if let Err(e) = send_empty_control(&mut channel, &mut sequence) {
+                                crate::trace::note("control", &format!("控制通道保活失败：{e}"));
+                                peer_closed.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            last_control = Instant::now();
+                            last_bytes = sent;
+                        }
+                    }
+                    continue;
+                }
                 Err(e) => {
                     crate::trace::note("control", &format!("控制通道断开：{e}"));
                     peer_closed.store(true, Ordering::SeqCst);
@@ -221,9 +279,9 @@ pub(super) fn spawn_control_watch(
                 let inner_mod = crate::u32_at(&wire_frame, 24);
                 if inner_mod == Some(0xFFFF_0004) {
                     crate::trace::note("control", "收到内层 0xFFFF0004，回 24 字节空帧");
-                    if let Ok(ack) = crate::frame_encode(0x15, sequence, 0, &[]) {
-                        let _ = channel.transmit(&ack);
-                        sequence = sequence.wrapping_add(1);
+                    if send_empty_control(&mut channel, &mut sequence).is_err() {
+                        peer_closed.store(true, Ordering::SeqCst);
+                        break;
                     }
                 }
                 continue;
@@ -261,9 +319,9 @@ pub(super) fn spawn_control_watch(
                     }
                     4 | 10 => {
                         let payload = if tag == 4 {
-                            net_info_reply(&local, None)
+                            net_info_reply(&net_info_ip, None)
                         } else {
-                            logical_addr(&local)
+                            logical_addr(&logical_ip)
                         };
                         let Ok(payload) = payload else { continue };
                         let Ok(pkt) =
@@ -297,6 +355,79 @@ mod tests {
 
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn control_heartbeat_requires_file_progress_and_stops_on_drop() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut peer = Channel::from_stream(listener.accept().unwrap().0, "peer").unwrap();
+        let progress = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = spawn_control_watch(
+            Channel::from_stream(client, "sender").unwrap(), [0; 32], vec![],
+            "127.0.0.1".into(), "127.0.0.1".into(), 8, Arc::new(AtomicBool::new(false)), stop.clone(),
+            Arc::new(AtomicBool::new(false)), Arc::new(PeerState::new()),
+            Some((progress.clone(), Duration::from_millis(80))),
+        );
+        let readers = Watchers { stop: stop.clone(), control: Some(handle), bytes: None };
+        for seq in 8..10 {
+            assert!(peer.try_read_frame(Duration::from_millis(250)).unwrap().is_none());
+            progress.fetch_add(1, Ordering::Relaxed);
+            let ack = peer.try_read_frame(Duration::from_secs(3)).unwrap().unwrap();
+            assert_eq!(crate::frame_decode(&ack).unwrap(), (crate::FRAME_MAGIC_WORD, 21, seq, 0, 0));
+        }
+        drop(readers);
+        assert!(stop.load(Ordering::SeqCst));
+        assert!(peer.try_read_frame(Duration::from_secs(1)).unwrap().is_none());
+        assert_eq!(peer.close_reason(), "eof");
+    }
+
+    #[test]
+    #[ignore = "100-second desktop control socket soak test"]
+    fn control_survives_90_second_idle_cutoff_during_slow_file_send() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut peer = Channel::from_stream(listener.accept().unwrap().0, "peer").unwrap();
+        let progress = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = spawn_control_watch(
+            Channel::from_stream(client, "sender").unwrap(), [0; 32], vec![],
+            "127.0.0.1".into(), "127.0.0.1".into(), 8, Arc::new(AtomicBool::new(false)), stop.clone(),
+            Arc::new(AtomicBool::new(false)), Arc::new(PeerState::new()),
+            Some((progress.clone(), CONTROL_INTERVAL)),
+        );
+        let _readers = Watchers { stop, control: Some(handle), bytes: None };
+        let start = Instant::now();
+        for seq in 8..13 {
+            // Simulate successful writes on the independent file stream.
+            progress.fetch_add(262144, Ordering::Relaxed);
+            let ack = peer.try_read_frame(CONTROL_INTERVAL + Duration::from_secs(6)).unwrap().unwrap();
+            assert_eq!(crate::frame_decode(&ack).unwrap(), (crate::FRAME_MAGIC_WORD, 21, seq, 0, 0));
+        }
+        assert!(start.elapsed() > Duration::from_secs(91));
+    }
+
+    #[test]
+    fn control_reader_terminates_on_eof_without_waiting_for_completion() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let remote = listener.accept().unwrap().0;
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = spawn_control_watch(
+            Channel::from_stream(client, "sender").unwrap(), [0; 32], vec![],
+            "127.0.0.1".into(), "127.0.0.1".into(), 8, Arc::new(AtomicBool::new(false)), stop.clone(),
+            closed.clone(), Arc::new(PeerState::new()), None,
+        );
+        drop(remote);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !handle.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        assert!(closed.load(Ordering::SeqCst));
     }
 
     #[test]

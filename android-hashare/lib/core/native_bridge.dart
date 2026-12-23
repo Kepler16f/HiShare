@@ -48,11 +48,13 @@ class SharedFileImport {
   final List<String> paths;
   final int failedCount;
   final bool importing;
+  final String errorDetail;
 
   const SharedFileImport(
     this.paths, {
     this.failedCount = 0,
     this.importing = false,
+    this.errorDetail = '',
   });
 
   factory SharedFileImport.fromPlatformValue(Object? value) {
@@ -61,10 +63,12 @@ class SharedFileImport {
         ? rawPaths.whereType<String>().where((path) => path.isNotEmpty).toList()
         : const <String>[];
     final failed = value is Map ? value['failedCount'] : null;
+    final rawDetail = value is Map ? value['errorDetail'] : null;
     return SharedFileImport(
       paths,
       failedCount: failed is int && failed > 0 ? failed : 0,
       importing: value is Map && value['importing'] == true,
+      errorDetail: rawDetail is String ? rawDetail.trim() : '',
     );
   }
 }
@@ -131,7 +135,7 @@ class UpdateCheckResult {
 
 class NativeBridge {
   static const _channel = MethodChannel('com.hashare.app/native');
-  static const String _desktopFallbackVersion = '0.2.0';
+  static const String _desktopFallbackVersion = '0.2.1';
 
   static Map<String, dynamic>? _winPrefsCache;
 

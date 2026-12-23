@@ -244,6 +244,31 @@ fn rand_seq() -> u64 {
     rand::rngs::OsRng.next_u64()
 }
 
+// Refresh the endpoint, never the identity or pairing key. Only positive,
+// recent share advertisements may redirect a send. The old endpoint remains
+// available for direct connections unless another identity has claimed it.
+fn resolve_endpoint<'a>(
+    peers: &'a [crate::peers::PeerInfo],
+    ip: &str,
+    id: Option<&str>,
+) -> Result<Option<&'a crate::peers::PeerInfo>> {
+    let live = peers.iter().filter(|p| {
+        p.port != 0 && p.accepts && p.seen.elapsed() <= crate::peers::offline_after(p)
+    });
+    let matched = live.clone().filter(|p| match id {
+        Some(id) => crate::peers::same_id(id, &p.id),
+        None => p.host == ip,
+    }).max_by_key(|p| p.seen);
+    let target = matched.map_or(ip, |p| p.host.as_str());
+    if let Some(id) = id {
+        if peers.iter().any(|p| p.host == target && !p.id.is_empty()
+            && !crate::peers::same_id(id, &p.id)) {
+            return Err(Error::Rejected("原地址已被其他设备使用，请刷新并重新选择".into()));
+        }
+    }
+    Ok(matched)
+}
+
 pub fn transmit(
     peer_ip: &str,
     peer_port: u16,
@@ -251,6 +276,18 @@ pub fn transmit(
     display_name: &str,
     log: &dyn Fn(&str),
     pin: Option<&str>,
+) -> Result<Report> {
+    transmit_to(peer_ip, peer_port, paths, display_name, log, pin, None)
+}
+
+pub(crate) fn transmit_to(
+    peer_ip: &str,
+    peer_port: u16,
+    paths: &[PathBuf],
+    display_name: &str,
+    log: &dyn Fn(&str),
+    pin: Option<&str>,
+    recipient_id: Option<&str>,
 ) -> Result<Report> {
     let started = Instant::now();
 
@@ -268,28 +305,50 @@ pub fn transmit(
 
     let cancel = cancel::CancelToken::new();
 
+    let mut peer = format!("{peer_ip}:{peer_port}");
     let outcome = {
         let mut attempt = 0u32;
-        let known = crate::peers::snapshot().into_iter()
-            .find(|p| p.host == peer_ip && !p.id.is_empty()).map(|p| p.id);
+        let initial = crate::peers::snapshot();
+        let known = recipient_id.or_else(|| initial.iter()
+            .find(|p| p.host == peer_ip && !p.id.is_empty() && crate::peers::online(p))
+            .map(|p| p.id.as_str()));
+        // Give the existing discovery worker a bounded chance to find an
+        // offline favorite before committing to a possibly stale TCP address.
+        if cfg!(any(windows, target_os = "linux")) && recipient_id.is_some()
+            && !matches!(resolve_endpoint(&initial, peer_ip, known), Ok(Some(_)))
+        {
+            crate::ffi::hashare_trigger_scan();
+            for _ in 0..15 {
+                if cancel.flag().load(Ordering::Relaxed)
+                    || matches!(resolve_endpoint(&crate::peers::snapshot(), peer_ip, known), Ok(Some(_)))
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        let mut last_host = peer_ip.to_owned();
+        let mut last_port = peer_port;
         loop {
             if cancel.flag().load(Ordering::Relaxed) {
                 break Err(Error::Cancelled("已取消发送".into()));
             }
             let mut offered = false;
-            let refreshed = if attempt > 0 {
-                crate::peers::snapshot().into_iter().find(|p| {
-                    p.port > 0 && p.accepts && p.seen.elapsed() < Duration::from_secs(10) &&
-                    match &known {
-                        Some(id) => *id == p.id && (pin.is_some() || p.host == peer_ip),
-                        None => p.host == peer_ip,
-                    }
-                })
-            } else { None };
-            let (host,port) = refreshed.as_ref().map(|p| (p.host.as_str(),p.port))
-                .unwrap_or((peer_ip,peer_port));
+            let peers = crate::peers::snapshot();
+            let refreshed = match resolve_endpoint(&peers, &last_host, known) {
+                Ok(p) => p,
+                Err(e) => break Err(e),
+            };
+            if let Some(p) = refreshed.filter(|_| recipient_id.is_some() || attempt > 0) {
+                last_host.clone_from(&p.host);
+                last_port = p.port;
+            }
+            let (host, port) = (last_host.as_str(), last_port);
+            peer = format!("{host}:{port}");
+            let busy = crate::peers::BusyHostGuard::new(host);
             let result = send_once(host, port, paths, display_name, log,
                 &progress, cancel.flag(), pin, &mut offered);
+            drop(busy);
             match result {
                 Err(e)
                     if e.retryable()
@@ -315,7 +374,6 @@ pub fn transmit(
             }
         }
     };
-    let peer = format!("{peer_ip}:{peer_port}");
     let sent = progress.load(Ordering::Relaxed);
     match &outcome {
         Ok(report) => crate::history::record(
@@ -364,6 +422,45 @@ mod tests {
     use crate::channel::Channel;
     use crate::transfer;
     use std::time::Duration;
+
+    #[test]
+    fn cross_subnet_wire_ips_keeps_real_ip_for_tlv10() {
+        let (t4_same, t10_same) =
+            session::cross_subnet_wire_ips("10.194.30.152", "10.194.129.65", false, false);
+        assert_eq!(t4_same, "10.194.30.152");
+        assert_eq!(t10_same, "10.194.30.152");
+
+        let (t4_alias, t10_real) =
+            session::cross_subnet_wire_ips("10.194.30.152", "10.195.233.94", true, false);
+        assert_eq!(t4_alias, "10.195.233.74");
+        assert_eq!(
+            t10_real, "10.194.30.152",
+            "TLV 10 logical_addr must always advertise the real data-channel IP"
+        );
+
+        let (t4_real, t10_real2) =
+            session::cross_subnet_wire_ips("10.194.30.152", "10.195.233.94", true, true);
+        assert_eq!(t4_real, "10.194.30.152");
+        assert_eq!(t10_real2, "10.194.30.152");
+    }
+
+    #[test]
+    fn endpoint_follows_known_id_and_refuses_reassigned_old_ip() {
+        let _guard = crate::peers::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::peers::reset_for_test();
+        let old = "10.1.2.3";
+        crate::peers::upsert("new-owner", "phone", old, 4567, "phone", true);
+        let reused = crate::peers::snapshot();
+        crate::peers::upsert("ABCDEF123456", "phone", "10.2.3.4", 32999, "phone", true);
+        let found = crate::peers::snapshot();
+        crate::peers::reset_for_test();
+        let id = Some("abcdef123456");
+        assert!(matches!(resolve_endpoint(&reused, old, id), Err(Error::Rejected(_))));
+        let current = resolve_endpoint(&found, old, id).unwrap().unwrap();
+        assert_eq!((current.host.as_str(), current.port), ("10.2.3.4", 32999));
+        assert!(resolve_endpoint(&[], old, id).unwrap().is_none());
+        assert_eq!(resolve_endpoint(&found, old, None).unwrap().unwrap().host, old);
+    }
 
     #[test]
     fn data_frame_size_accounts_for_header() {
@@ -502,11 +599,13 @@ mod tests {
             key,
             dev,
             "127.0.0.1".into(),
+            "127.0.0.1".into(),
             0,
             cancel.clone(),
             stop.clone(),
             Arc::new(AtomicBool::new(false)),
             Arc::new(PeerState::new()),
+            None,
         );
 
         let deadline = Instant::now() + Duration::from_secs(2);

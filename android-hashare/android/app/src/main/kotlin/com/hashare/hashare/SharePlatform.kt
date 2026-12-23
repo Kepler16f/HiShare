@@ -105,7 +105,7 @@ internal class SharePlatform(context: Context) : ContextWrapper(context.applicat
                         "liquidGlassMode" to liquidGlassMode,
                         "savedDevicesJson" to savedDevicesJson,
                         "tzOffsetSecs" to tzOffsetSecs,
-                        "versionName" to (pkgInfo?.versionName ?: "0.2.0"),
+                        "versionName" to (pkgInfo?.versionName ?: "0.2.1"),
                         "autoCheckUpdate" to autoCheckUpdate,
                         "showReceiveLocation" to prefs.getBoolean(KEY_SHOW_RECEIVE_LOCATION, true)
                     )

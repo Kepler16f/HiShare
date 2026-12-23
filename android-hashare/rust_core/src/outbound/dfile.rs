@@ -8,6 +8,30 @@ use super::*;
 
 pub(super) const BATCH_BYTES: usize = 256 * 1024;
 
+// Start at one full DFile frame on Windows. A slow write is backpressure:
+// drain peer feedback more often without changing the negotiated frame size.
+fn next_batch_limit(limit: usize, elapsed: Duration) -> usize {
+    if elapsed >= Duration::from_millis(150) {
+        64 * 1024
+    } else if elapsed < Duration::from_millis(25) {
+        (limit * 2).min(BATCH_BYTES)
+    } else {
+        limit
+    }
+}
+
+#[test]
+fn slow_writes_back_off_and_fast_writes_restore_batching() {
+    let small = next_batch_limit(BATCH_BYTES, Duration::from_secs(1));
+    assert_eq!(small, 65536);
+    assert_eq!(next_batch_limit(small, Duration::from_millis(60)), small);
+    let fast = Duration::from_millis(3);
+    let medium = next_batch_limit(small, fast);
+    assert_eq!(medium, 131072);
+    assert_eq!(next_batch_limit(medium, fast), BATCH_BYTES);
+    assert_eq!(next_batch_limit(BATCH_BYTES, fast), BATCH_BYTES);
+}
+
 pub fn chunk_size() -> usize {
     let from_env = crate::env::text("HISHARE_CHUNK")
         .and_then(|v| v.trim().parse::<usize>().ok());
@@ -135,6 +159,7 @@ pub(super) fn send_file_chunks(
     let mut offset: u64 = 0;
 
     let mut batch: Vec<u8> = Vec::with_capacity(BATCH_BYTES + chunk + 64);
+    let mut batch_limit = if cfg!(windows) { 64 * 1024 } else { BATCH_BYTES };
 
     let mut sent = 0u64;
     let mut batch_content = 0u64;
@@ -175,7 +200,7 @@ pub(super) fn send_file_chunks(
         batch.extend_from_slice(&wire_frame);
         batch_content += filled as u64;
         let mut flushed = false;
-        if batch.len() >= BATCH_BYTES {
+        if batch.len() >= batch_limit {
             if cancelled(&cancel) {
                 crate::trace::note(
                     "file#1",
@@ -183,7 +208,11 @@ pub(super) fn send_file_chunks(
                 );
                 return Err(cancel_error(cancel));
             }
+            let write_start = Instant::now();
             chan.transmit(&batch)?;
+            if cfg!(windows) {
+                batch_limit = next_batch_limit(batch_limit, write_start.elapsed());
+            }
             batch.clear();
             sent += batch_content;
             progress.fetch_add(batch_content, Ordering::Relaxed);
@@ -300,6 +329,48 @@ pub(super) fn send_file_chunks(
     }
     Ok(())
 }
+#[test]
+fn delayed_reader_gets_every_file_byte_once_in_order() {
+    use std::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut sender = Channel::from_stream(TcpStream::connect(addr).unwrap(), "phone").unwrap();
+    let mut receiver = Channel::from_stream(listener.accept().unwrap().0, "desktop").unwrap();
+    let key = [3u8; 32];
+    let bytes: Vec<u8> = (0..(3 * 1024 * 1024 + 43)).map(|n| (n % 251) as u8).collect();
+    let size = bytes.len() as u64;
+    let path = std::env::temp_dir().join(format!("hashare-batch-{}.bin", rand::random::<u64>()));
+    std::fs::write(&path, &bytes).unwrap();
+    let file = Outgoing {
+        path, size, id: 1, name: "batch.bin".into(), rel_path: "batch.bin".into(),
+    };
+    let reader = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(350));
+        let mut output = Vec::new();
+        for seq in 0u32.. {
+            let frame = receiver.try_read_dfile(Duration::from_secs(10)).unwrap().unwrap();
+            let (kind, flag, _, tr, _) = transfer::parse_dfile_header(&frame).unwrap();
+            assert_eq!((kind, tr), (4, 1));
+            let (id, index, data) = transfer::dfile_parse_chunk(&key, &frame[8..]).unwrap();
+            assert_eq!((id, index), (1, seq));
+            output.extend_from_slice(&data);
+            if flag == 3 { break; }
+        }
+        output
+    });
+    let progress = AtomicU64::new(0);
+    let mut written = 0;
+    let result = send_file_chunks(
+        &mut sender, &key, &file, &mut written, &mut Vec::new(), &mut None,
+        1, Instant::now(), size, &|_| {}, &AtomicBool::new(false),
+        &progress, &PeerState::new(),
+    );
+    std::fs::remove_file(&file.path).unwrap();
+    result.unwrap();
+    assert_eq!((written, progress.load(Ordering::Relaxed)), (size, size));
+    assert!(reader.join().unwrap() == bytes);
+}
+
 pub(super) fn send_batch(
     chan: &mut Channel,
     key: &[u8],

@@ -11,11 +11,15 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.res.AssetFileDescriptor
 import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.webkit.MimeTypeMap
 import androidx.core.app.ActivityCompat
@@ -31,11 +35,15 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.file.Files
+import java.util.UUID
 
 class MainActivity : FlutterActivity() {
 
@@ -447,8 +455,8 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun sendCacheDir(): File {
-        return File(cacheDir, "send_staging").apply { mkdirs() }
+    private fun sendCacheDir(appContext: Context = applicationContext): File {
+        return File(appContext.cacheDir, "send_staging").apply { mkdirs() }
     }
 
     private fun clearSendCacheDir() {
@@ -458,14 +466,63 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun queryDisplayName(uri: Uri): String {
-        val name = ShareEngine.platform.queryDisplayName(uri)
-        val clean = (name ?: uri.lastPathSegment ?: "file_${System.currentTimeMillis()}")
+    private fun trimOldStagingIfLowSpace(stagingRoot: File, requiredBytes: Long) {
+        try {
+            val need = maxOf(requiredBytes + 64L * 1024L * 1024L, 256L * 1024L * 1024L)
+            if (stagingRoot.usableSpace >= need) return
+            val cutoff = System.currentTimeMillis() - 10L * 60L * 1000L
+            val candidates = stagingRoot.listFiles()
+                ?.filter { it.isDirectory && it.lastModified() < cutoff }
+                ?.sortedBy { it.lastModified() }
+                ?: return
+            for (dir in candidates) {
+                dir.deleteRecursively()
+                if (stagingRoot.usableSpace >= need) break
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun sanitizeFileName(rawName: String?, mimeType: String? = null): String {
+        var clean = (rawName ?: "")
+            .replace(Regex("[\\u0000-\\u001F\\u007F]"), "")
             .replace(Regex("[/\\\\:*?\"<>|]"), "_")
             .trim()
-        return if (clean.isEmpty() || clean == "." || clean == "..") {
-            "file_${System.currentTimeMillis()}"
-        } else clean
+            .trimEnd('.')
+        if (clean.isEmpty() || clean == "." || clean == "..") {
+            clean = "file_${System.currentTimeMillis()}"
+        }
+        val dot = clean.lastIndexOf('.')
+        val hasExt = dot > 0 && dot < clean.length - 1 && (clean.length - dot) <= 12
+        var base = if (hasExt) clean.substring(0, dot) else clean
+        var ext = if (hasExt) clean.substring(dot) else ""
+        if (ext.isEmpty() && !mimeType.isNullOrBlank() && mimeType != "*/*" && mimeType != "application/octet-stream") {
+            val inferred = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)
+            if (!inferred.isNullOrBlank()) {
+                ext = ".$inferred"
+            }
+        }
+        // Linux ext4/f2fs enforces a 255-byte filename limit; cap safely below 200 UTF-8 bytes
+        val maxBaseBytes = (190 - ext.toByteArray(Charsets.UTF_8).size).coerceAtLeast(32)
+        if (base.toByteArray(Charsets.UTF_8).size > maxBaseBytes) {
+            val sb = StringBuilder()
+            var used = 0
+            for (ch in base) {
+                val b = ch.toString().toByteArray(Charsets.UTF_8).size
+                if (used + b > maxBaseBytes) break
+                sb.append(ch)
+                used += b
+            }
+            base = sb.toString().ifEmpty { "file_${System.currentTimeMillis()}" }
+        }
+        return "$base$ext"
+    }
+
+    private fun queryDisplayName(uri: Uri, resolver: ContentResolver = applicationContext.contentResolver): String {
+        val name = ShareEngine.platform.queryDisplayName(uri)
+        val mime = runCatching { resolver.getType(uri) }.getOrNull()
+        val fallback = runCatching { uri.lastPathSegment?.substringAfterLast('/') }.getOrNull()
+        return sanitizeFileName(name ?: fallback, mime)
     }
 
     private fun availableCachePath(dir: File, name: String): File {
@@ -484,38 +541,245 @@ class MainActivity : FlutterActivity() {
         return path
     }
 
-    private fun stageUriToCache(uri: Uri, batchDir: File, allowTree: Boolean = false): String? {
-        var destination: File? = null
-        return try {
-            if (allowTree && DocumentsContract.isTreeUri(uri)) {
-                val documentId = if (DocumentsContract.isDocumentUri(this, uri)) {
-                    DocumentsContract.getDocumentId(uri)
-                } else {
-                    DocumentsContract.getTreeDocumentId(uri)
-                }
-                val document = DocumentsContract.buildDocumentUriUsingTree(uri, documentId)
-                if (contentResolver.getType(document) == DocumentsContract.Document.MIME_TYPE_DIR) {
-                    val folder = availableCachePath(batchDir, queryDisplayName(document))
-                    destination = folder
-                    stageSharedTree(uri, documentId, folder)
-                    return folder.absolutePath
-                }
+    private fun isAppPrivatePath(appContext: Context, file: File): Boolean {
+        val canonical = runCatching { file.canonicalPath }.getOrElse { return true }
+        val privateRoots = buildList {
+            runCatching { appContext.filesDir.canonicalPath }.getOrNull()?.let(::add)
+            runCatching { appContext.cacheDir.canonicalPath }.getOrNull()?.let(::add)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                runCatching { appContext.dataDir.canonicalPath }.getOrNull()?.let(::add)
             }
-            val dst = availableCachePath(batchDir, queryDisplayName(uri))
-            destination = dst
-            contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(dst).use { output ->
-                    input.copyTo(output, 65536)
+            add("/data/data/${appContext.packageName}")
+        }
+        if (privateRoots.any { root -> canonical == root || canonical.startsWith("$root/") }) {
+            return true
+        }
+        return canonical.contains("/data/user/") && canonical.contains("/${appContext.packageName}/")
+    }
+
+    private fun copyStreamBuffered(input: InputStream, output: FileOutputStream) {
+        val buffer = ByteArray(512 * 1024)
+        while (true) {
+            val read = input.read(buffer)
+            if (read <= 0) break
+            output.write(buffer, 0, read)
+        }
+        output.flush()
+    }
+
+    private fun copyAssetFdToFile(afd: AssetFileDescriptor, dst: File) {
+        val declared = afd.declaredLength
+        afd.createInputStream().use { input ->
+            FileOutputStream(dst).use { output ->
+                if (afd.startOffset == 0L) {
+                    val srcCh = input.channel
+                    val srcSize = runCatching { srcCh.size() }.getOrDefault(-1L)
+                    if (srcSize > 0L) {
+                        val target = if (declared in 1L..srcSize) declared else srcSize
+                        var transferred = 0L
+                        val ok = runCatching {
+                            val dstCh = output.channel
+                            while (transferred < target) {
+                                val n = srcCh.transferTo(
+                                    transferred,
+                                    minOf(4L * 1024L * 1024L, target - transferred),
+                                    dstCh
+                                )
+                                if (n <= 0L) break
+                                transferred += n
+                            }
+                            output.flush()
+                            transferred == target
+                        }.getOrDefault(false)
+                        if (ok) return
+                        if (transferred > 0L) {
+                            throw IOException("文件通道复制未完成（$transferred/$target）")
+                        }
+                    }
                 }
-            } ?: return null
-            dst.absolutePath
-        } catch (_: Exception) {
+                copyStreamBuffered(input, output)
+            }
+        }
+    }
+
+    private fun copyContentUriWithFallback(
+        resolver: ContentResolver,
+        uri: Uri,
+        stagingRoot: File,
+        tmpFile: File
+    ) {
+        val retryDelaysMs = longArrayOf(0L, 180L, 450L)
+        var lastError: Throwable? = null
+
+        for ((attempt, delayMs) in retryDelaysMs.withIndex()) {
+            if (delayMs > 0L) {
+                runCatching { Thread.sleep(delayMs) }
+            }
+            tmpFile.delete()
+
+            // 1. Standard AssetFileDescriptor (supports both regular FileProvider files and pipes)
+            try {
+                resolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    if (afd.declaredLength > 0L) {
+                        trimOldStagingIfLowSpace(stagingRoot, afd.declaredLength)
+                    }
+                    copyAssetFdToFile(afd, tmpFile)
+                    return
+                }
+            } catch (e: Throwable) {
+                lastError = e
+                if (e is SecurityException) break
+            }
+
+            // 2. Direct ParcelFileDescriptor fallback
+            try {
+                resolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    if (pfd.statSize > 0L) {
+                        trimOldStagingIfLowSpace(stagingRoot, pfd.statSize)
+                    }
+                    ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
+                        FileOutputStream(tmpFile).use { output ->
+                            copyStreamBuffered(input, output)
+                        }
+                    }
+                    return
+                }
+            } catch (e: Throwable) {
+                lastError = e
+                if (e is SecurityException) break
+            }
+
+            // 3. Direct ContentResolver.openInputStream fallback
+            try {
+                resolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(tmpFile).use { output ->
+                        copyStreamBuffered(input, output)
+                    }
+                    return
+                }
+            } catch (e: Throwable) {
+                lastError = e
+                if (e is SecurityException) break
+            }
+
+            // 4. Virtual / typed document export fallback (e.g. cloud docs, note/office apps)
+            try {
+                val streamMime = runCatching {
+                    resolver.getStreamTypes(uri, "*/*")?.firstOrNull()
+                }.getOrNull() ?: "*/*"
+                resolver.openTypedAssetFileDescriptor(uri, streamMime, null)?.use { afd ->
+                    if (afd.declaredLength > 0L) {
+                        trimOldStagingIfLowSpace(stagingRoot, afd.declaredLength)
+                    }
+                    copyAssetFdToFile(afd, tmpFile)
+                    return
+                }
+            } catch (e: Throwable) {
+                lastError = e
+                if (e is SecurityException) break
+            }
+
+            // Only retry transient I/O or file-not-yet-flushed errors from apps finishing large exports
+            if (attempt < retryDelaysMs.lastIndex &&
+                lastError !is FileNotFoundException &&
+                lastError !is IOException
+            ) {
+                break
+            }
+        }
+        throw (lastError ?: IOException("无法打开分享内容流"))
+    }
+
+    private fun describeStageError(error: Throwable): String {
+        val msg = error.message.orEmpty()
+        return when {
+            error is SecurityException -> "原应用读取授权已失效"
+            msg.contains("ENOSPC", ignoreCase = true) ||
+                msg.contains("No space left", ignoreCase = true) -> "设备缓存空间不足"
+            msg.contains("ENAMETOOLONG", ignoreCase = true) -> "文件名过长"
+            error is FileNotFoundException -> "原应用文件尚未导出完成或已被清理"
+            else -> "文件读取中断"
+        }
+    }
+
+    private fun stageUriToCache(
+        uri: Uri,
+        batchDir: File,
+        allowTree: Boolean = false,
+        appContext: Context = applicationContext,
+        onError: ((String) -> Unit)? = null
+    ): String? {
+        val resolver = appContext.contentResolver
+        val stagingRoot = sendCacheDir(appContext)
+        var destination: File? = null
+        val tmpFile = File(batchDir, ".staging_${UUID.randomUUID()}.tmp")
+        return try {
+            if (uri.scheme == ContentResolver.SCHEME_FILE) {
+                val srcPath = uri.path ?: throw IOException("无效文件路径")
+                val srcFile = File(srcPath)
+                if (isAppPrivatePath(appContext, srcFile) || !srcFile.isFile || !srcFile.canRead()) {
+                    throw SecurityException("无法访问该文件路径")
+                }
+                trimOldStagingIfLowSpace(stagingRoot, srcFile.length())
+                FileInputStream(srcFile).use { input ->
+                    FileOutputStream(tmpFile).use { output ->
+                        copyStreamBuffered(input, output)
+                    }
+                }
+                val finalDst = availableCachePath(batchDir, sanitizeFileName(srcFile.name))
+                destination = finalDst
+                if (!tmpFile.renameTo(finalDst)) {
+                    tmpFile.copyTo(finalDst, overwrite = true)
+                    tmpFile.delete()
+                }
+                return finalDst.absolutePath
+            }
+
+            if (allowTree) {
+                val treeDirResult = runCatching {
+                    if (!DocumentsContract.isTreeUri(uri)) return@runCatching null
+                    val documentId = if (DocumentsContract.isDocumentUri(appContext, uri)) {
+                        DocumentsContract.getDocumentId(uri)
+                    } else {
+                        DocumentsContract.getTreeDocumentId(uri)
+                    }
+                    val document = DocumentsContract.buildDocumentUriUsingTree(uri, documentId)
+                    if (resolver.getType(document) == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        val folder = availableCachePath(batchDir, queryDisplayName(document, resolver))
+                        destination = folder
+                        stageSharedTree(uri, documentId, folder, appContext)
+                        folder.absolutePath
+                    } else {
+                        null
+                    }
+                }.getOrNull()
+                if (treeDirResult != null) return treeDirResult
+            }
+
+            // Pin and drain the provider FD/stream first so transient exports or short-lived grants succeed
+            copyContentUriWithFallback(resolver, uri, stagingRoot, tmpFile)
+            val finalDst = availableCachePath(batchDir, queryDisplayName(uri, resolver))
+            destination = finalDst
+            if (!tmpFile.renameTo(finalDst)) {
+                tmpFile.copyTo(finalDst, overwrite = true)
+                tmpFile.delete()
+            }
+            finalDst.absolutePath
+        } catch (e: Throwable) {
+            tmpFile.delete()
             destination?.deleteRecursively()
+            onError?.invoke(describeStageError(e))
             null
         }
     }
 
-    private fun stageSharedTree(treeUri: Uri, rootId: String, destination: File) {
+    private fun stageSharedTree(
+        treeUri: Uri,
+        rootId: String,
+        destination: File,
+        appContext: Context = applicationContext
+    ) {
+        val resolver = appContext.contentResolver
         if (!destination.mkdir()) throw IOException("Could not stage directory")
         val pending = ArrayDeque<Pair<String, File>>()
         val visited = hashSetOf(rootId)
@@ -528,17 +792,17 @@ class MainActivity : FlutterActivity() {
         while (pending.isNotEmpty()) {
             val (documentId, directory) = pending.removeFirst()
             val children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, documentId)
-            contentResolver.query(children, columns, null, null, null)?.use { cursor ->
+            resolver.query(children, columns, null, null, null)?.use { cursor ->
                 while (cursor.moveToNext()) {
                     val childId = cursor.getString(0)
                     val document = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
                     if (cursor.getString(1) == DocumentsContract.Document.MIME_TYPE_DIR) {
                         if (!visited.add(childId)) throw IOException("Repeated shared directory")
-                        val childDirectory = availableCachePath(directory, queryDisplayName(document))
+                        val childDirectory = availableCachePath(directory, queryDisplayName(document, resolver))
                         if (!childDirectory.mkdir()) throw IOException("Could not stage directory")
                         pending.addLast(childId to childDirectory)
                     } else {
-                        if (stageUriToCache(document, directory) == null) {
+                        if (stageUriToCache(document, directory, appContext = appContext) == null) {
                             throw IOException("Could not read shared file")
                         }
                         stagedFile = true
@@ -552,38 +816,71 @@ class MainActivity : FlutterActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null ||
             (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE)) return
+        // Ignore stale share intents replayed by Android Recents (their URI grants have already expired)
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+
         val uris = linkedSetOf<Uri>()
+        fun addIfSupported(uri: Uri?) {
+            if (uri == null) return
+            val scheme = uri.scheme
+            if (scheme == ContentResolver.SCHEME_CONTENT || scheme == ContentResolver.SCHEME_FILE) {
+                uris.add(uri)
+            }
+        }
         runCatching {
             if (intent.action == Intent.ACTION_SEND_MULTIPLE) {
                 IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
-                    ?.filterIsInstance<Uri>()?.let(uris::addAll)
+                    ?.filterIsInstance<Uri>()?.forEach(::addIfSupported)
             } else {
-                IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
-                    ?.let(uris::add)
+                addIfSupported(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
             }
         }
         intent.clipData?.let { clip ->
-            for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let(uris::add)
+            for (i in 0 until clip.itemCount) addIfSupported(clip.getItemAt(i).uri)
         }
-        if (uris.isEmpty()) intent.data?.let(uris::add)
+        if (uris.isEmpty()) addIfSupported(intent.data)
+
+        val sharedText = if (uris.isEmpty() && intent.action == Intent.ACTION_SEND) {
+            intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.takeIf { it.isNotBlank() }
+                ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
 
         ShareEngine.beginSharedImport()
-        if (uris.isEmpty()) {
-            ShareEngine.deliverSharedFiles(emptyList(), 1)
+        if (uris.isEmpty() && sharedText == null) {
+            ShareEngine.deliverSharedFiles(emptyList(), 1, "原应用未提供可读取的文件链接")
             return
         }
+
+        val appContext = applicationContext
+        val mainHandler = Handler(Looper.getMainLooper())
         Thread {
+            var firstError: String? = null
+            var failedCount = 0
             val staged = try {
-                val batchDir = Files.createTempDirectory(sendCacheDir().toPath(), "share_").toFile()
-                uris.mapNotNull { uri ->
-                    if (uri.scheme != ContentResolver.SCHEME_CONTENT) return@mapNotNull null
-                    stageUriToCache(uri, batchDir, allowTree = true)
-                }.also { if (it.isEmpty()) batchDir.delete() }
-            } catch (_: Exception) {
+                val batchDir = Files.createTempDirectory(sendCacheDir(appContext).toPath(), "share_").toFile()
+                if (uris.isNotEmpty()) {
+                    uris.mapNotNull { uri ->
+                        stageUriToCache(uri, batchDir, allowTree = true, appContext = appContext) { reason ->
+                            if (firstError == null) firstError = reason
+                        }
+                    }.also { list ->
+                        failedCount = uris.size - list.size
+                        if (list.isEmpty()) batchDir.deleteRecursively()
+                    }
+                } else {
+                    val textFile = availableCachePath(batchDir, "分享文本.txt")
+                    textFile.writeText(sharedText!!, Charsets.UTF_8)
+                    listOf(textFile.absolutePath)
+                }
+            } catch (e: Throwable) {
+                firstError = describeStageError(e)
+                failedCount = maxOf(uris.size, 1)
                 emptyList()
             }
-            runOnUiThread {
-                ShareEngine.deliverSharedFiles(staged, uris.size - staged.size)
+            mainHandler.post {
+                ShareEngine.deliverSharedFiles(staged, failedCount, firstError)
             }
         }.start()
     }

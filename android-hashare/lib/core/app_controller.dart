@@ -32,7 +32,11 @@ class AppController extends ChangeNotifier {
       'https://github.com/SoulLinkIly/HiShare';
   static const String developerName = 'Kepler16f';
 
-  late final HaShareFfi _ffi = HaShareFfi.instance;
+  AppController({HaShareFfi? ffi}) : _injectedFfi = ffi;
+
+  final HaShareFfi? _injectedFfi;
+  late final HaShareFfi _ffi = _injectedFfi ?? HaShareFfi.instance;
+  final _rediscoveryCooldown = Stopwatch();
 
   EngineSnapshot snapshot = EngineSnapshot.empty();
   List<HistoryRecord> history = [];
@@ -143,7 +147,7 @@ class AppController extends ChangeNotifier {
   bool minimizeToTray = true;
   int configuredTcpPort = 5684;
   int configuredUdpPort = 5684;
-  String appVersion = '0.2.0';
+  String appVersion = '0.2.1';
   bool autoCheckUpdate = true;
   bool showReceiveLocation = true;
   bool receiveOverlayAllowed = false;
@@ -471,54 +475,23 @@ class AppController extends ChangeNotifier {
   }
 
   PeerDevice? _resolvePeerForSaved(SavedDevice dev, List<PeerDevice> peers) {
-    if (dev.id.isNotEmpty) {
-      for (final p in peers) {
-        if (dev.matchesExactId(p)) return p;
-      }
+    final peer = onlineRecipient(peers, dev.host, dev.id);
+    if (peer == null) return null;
+    if (dev.id.isEmpty && savedDevices.any((d) => d.matchesExactId(peer))) {
+      return null;
     }
-    if (paired.containsKey(dev.id)) return null;
-    for (final p in peers) {
-      if (!dev.matchesName(p)) continue;
-      final claimedByOther = savedDevices.any(
-        (other) => !identical(other, dev) && other.matchesExactId(p),
-      );
-      if (!claimedByOther) return p;
-    }
-    if (dev.host.isNotEmpty) {
-      for (final p in peers) {
-        if (!dev.matchesHost(p)) continue;
-        final claimedByOther = savedDevices.any(
-          (other) => !identical(other, dev) && other.matchesExactId(p),
-        );
-        if (!claimedByOther) return p;
-      }
-    }
-    return null;
+    return peer;
   }
 
-  bool isDeviceSaved(PeerDevice peer) {
-    for (final dev in savedDevices) {
-      if (identical(_resolvePeerForSaved(dev, snapshot.peers), peer) ||
-          _resolvePeerForSaved(dev, [peer]) != null &&
-              _resolvePeerForSaved(dev, snapshot.peers) == null) {
-        return true;
-      }
-    }
-    return false;
-  }
+  bool isDeviceSaved(PeerDevice peer) =>
+      savedDevices.any((d) => d.matchesPeer(peer));
 
   PeerDevice? findLivePeerForSaved(SavedDevice dev) {
     return _resolvePeerForSaved(dev, snapshot.peers);
   }
 
   Future<void> toggleSavePeer(PeerDevice peer) async {
-    final idx = savedDevices.indexWhere(
-      (d) =>
-          identical(_resolvePeerForSaved(d, snapshot.peers), peer) ||
-          d.matchesExactId(peer) ||
-          d.matchesName(peer) ||
-          d.matchesHost(peer),
-    );
+    final idx = savedDevices.indexWhere((d) => d.matchesPeer(peer));
     if (idx >= 0) {
       final removed = savedDevices[idx];
       forgetPair(removed.id);
@@ -571,7 +544,7 @@ class AppController extends ChangeNotifier {
     }
     if (idx < 0) {
       idx = list.indexWhere(
-        (d) => (id.isNotEmpty && d.id == id) || d.host == cleanHost,
+        (d) => sameDeviceId(d.id, id) || (d.id.isEmpty && d.host == cleanHost),
       );
     }
     if (idx >= 0) {
@@ -623,9 +596,10 @@ class AppController extends ChangeNotifier {
 
   void pingSavedDevice(SavedDevice dev) {
     if (dev.host.isEmpty) return;
-    final rc = _ffi.pingIp(dev.host);
+    if (!Platform.isAndroid) _ffi.triggerScan();
+    final rc = _ffi.pingIp(findLivePeerForSaved(dev)?.host ?? dev.host);
     if (rc == 0) {
-      onBannerMessage?.call('正在单播探测 ${dev.displayName} (${dev.host})', false);
+      onBannerMessage?.call('正在重新发现 ${dev.displayName}', false);
     } else {
       onBannerMessage?.call('请先开启监听服务后再探测设备', true);
     }
@@ -643,45 +617,14 @@ class AppController extends ChangeNotifier {
   void _syncSavedDevicesWithPeers(List<PeerDevice> peers) {
     if (savedDevices.isEmpty || peers.isEmpty) return;
     var changed = false;
+    var pairingChanged = false;
     final nextList = List<SavedDevice>.from(savedDevices);
     for (var i = 0; i < nextList.length; i++) {
       final dev = nextList[i];
-      PeerDevice? match;
-      if (dev.id.isNotEmpty) {
-        for (final p in peers) {
-          if (dev.matchesExactId(p)) {
-            match = p;
-            break;
-          }
-        }
-      }
-      if (match == null && paired.containsKey(dev.id)) continue;
-      if (match == null) {
-        for (final p in peers) {
-          if (!dev.matchesName(p)) continue;
-          final claimedByOther = nextList.asMap().entries.any(
-            (e) => e.key != i && e.value.matchesExactId(p),
-          );
-          if (!claimedByOther) {
-            match = p;
-            break;
-          }
-        }
-      }
-      if (match == null && dev.host.isNotEmpty) {
-        for (final p in peers) {
-          if (!dev.matchesHost(p)) continue;
-          final claimedByOther = nextList.asMap().entries.any(
-            (e) => e.key != i && e.value.matchesExactId(p),
-          );
-          if (!claimedByOther) {
-            match = p;
-            break;
-          }
-        }
-      }
+      final match = _resolvePeerForSaved(dev, peers);
       if (match == null) continue;
-      final nextId = match.id.isNotEmpty ? match.id : dev.id;
+      // Keep the original ID spelling, which is also the key in the trust map.
+      final nextId = dev.id.isNotEmpty ? dev.id : match.id;
       final nextHost = match.host.isNotEmpty ? match.host : dev.host;
       final nextPort = match.port > 0 ? match.port : dev.port;
       final nextKind = match.kind.isNotEmpty && match.kind != 'unknown'
@@ -699,6 +642,21 @@ class AppController extends ChangeNotifier {
           nextKind != dev.kind ||
           nextOrigName != dev.originalName ||
           nextName != dev.name) {
+        final card = paired[dev.id];
+        if (card != null &&
+            (card.host != nextHost || card.port != nextPort) &&
+            PairCard.lan(nextHost) &&
+            nextPort >= 1024 &&
+            nextPort <= 65535) {
+          paired[dev.id] = PairCard(
+            card.name,
+            nextHost,
+            nextPort,
+            card.id,
+            card.key,
+          );
+          pairingChanged = true;
+        }
         nextList[i] = dev.copyWith(
           id: nextId,
           host: nextHost,
@@ -712,6 +670,7 @@ class AppController extends ChangeNotifier {
     }
     if (changed) {
       savedDevices = nextList;
+      if (pairingChanged) _persistOptions();
       _persistSavedDevices();
     }
   }
@@ -1008,7 +967,10 @@ class AppController extends ChangeNotifier {
     importingSharedFiles = imported.importing;
     pendingSharedFiles = [...pendingSharedFiles, ...imported.paths];
     if (imported.failedCount > 0) {
-      sharedImportError = '${imported.failedCount} 个分享项目无法读取，请从原应用重新分享';
+      final detail = imported.errorDetail.isNotEmpty
+          ? '（${imported.errorDetail}）'
+          : '';
+      sharedImportError = '${imported.failedCount} 个分享项目无法读取$detail，请从原应用重新分享';
     } else if (imported.paths.isNotEmpty && !imported.importing) {
       sharedImportError = null;
     }
@@ -1096,18 +1058,6 @@ class AppController extends ChangeNotifier {
 
   Future<void> retry(SendAttempt job) async {
     if (!failedSends.contains(job)) return;
-    final expected = _recipients[job];
-    if (expected != null &&
-        snapshot.peers.any(
-          (p) =>
-              p.online &&
-              p.host == job.host &&
-              p.id.isNotEmpty &&
-              p.id != expected,
-        )) {
-      onBannerMessage?.call('该地址已由其他设备使用，请重新选择接收设备', true);
-      return;
-    }
     if (job.paths.any(
       (p) =>
           !FileSystemEntity.isFileSync(p) &&
@@ -1117,12 +1067,9 @@ class AppController extends ChangeNotifier {
       return;
     }
     failedSends.remove(job);
-    final error = await sendToPeer(
-      host: job.host,
-      port: job.port,
-      explicitPaths: job.paths,
-      fingerprint: _pins[job],
-    );
+    // Reuse the queued identity and key, not the current occupant of the old IP.
+    queue.add(job);
+    final error = _advance();
     if (error != null) {
       onBannerMessage?.call(error, true);
     }
@@ -1141,7 +1088,21 @@ class AppController extends ChangeNotifier {
     required int port,
     List<String>? explicitPaths,
     String? fingerprint,
+    String? recipientId,
   }) async {
+    // Capture the selection before the file picker can yield to discovery.
+    final selected = recipientId != null && recipientId.isNotEmpty;
+    final known = savedDevices
+        .where(
+          (d) =>
+              paired.containsKey(d.id) &&
+              (selected ? sameDeviceId(d.id, recipientId) : d.host == host),
+        )
+        .firstOrNull;
+    final pin = fingerprint ?? paired[known?.id]?.key;
+    final expected = selected
+        ? recipientId
+        : known?.id ?? onlineRecipient(snapshot.peers, host, null)?.id;
     List<String> paths = explicitPaths ?? [];
     if (paths.isEmpty && importingSharedFiles) {
       return '正在暂存分享文件，请稍候再发送';
@@ -1155,18 +1116,13 @@ class AppController extends ChangeNotifier {
     }
     if (paths.isEmpty) return null;
 
-    final job = (host: host, port: port, paths: paths);
-    final known = savedDevices
-        .where((d) => d.host == host && paired.containsKey(d.id))
-        .firstOrNull;
-    final pin = fingerprint ?? paired[known?.id]?.key;
+    final job = (
+      host: host,
+      port: port,
+      paths: List<String>.unmodifiable(paths),
+    );
     if (pin != null) _pins[job] = pin;
-    for (final p in snapshot.peers) {
-      if (p.host == host && p.online && p.id.isNotEmpty) {
-        _recipients[job] = p.id;
-        break;
-      }
-    }
+    if (expected != null && expected.isNotEmpty) _recipients[job] = expected;
     queue.add(job);
     if (usesPendingFiles) clearPendingShared();
     if (_sending != null) {
@@ -1188,21 +1144,25 @@ class AppController extends ChangeNotifier {
     while (_sending == null && queue.isNotEmpty) {
       final job = queue.removeAt(0);
       final expected = _recipients[job];
-      final live = snapshot.peers
-          .where((p) => p.online && p.host == job.host)
-          .firstOrNull;
+      final live = onlineRecipient(snapshot.peers, job.host, expected);
+      final host = live?.host ?? job.host;
       final changed =
           expected != null &&
-          live != null &&
-          live.id.isNotEmpty &&
-          live.id != expected;
+          snapshot.peers.any(
+            (p) =>
+                p.online &&
+                p.host == host &&
+                p.id.isNotEmpty &&
+                !sameDeviceId(expected, p.id),
+          );
       final rc = changed
           ? -6
           : _ffi.sendFiles(
-              host: job.host,
+              host: host,
               port: live != null && live.port > 0 ? live.port : job.port,
               paths: job.paths,
               pin: _pins[job],
+              recipientId: expected,
             );
       if (rc == 0) {
         _sending = job;
@@ -1267,6 +1227,30 @@ class AppController extends ChangeNotifier {
 
   Future<bool> openSavedFile(String path) => NativeBridge.openFile(path);
 
+  // Request discovery on an online -> offline transition, not every poll
+  // while a device is away. Keep discovery within the configured networks.
+  void _refreshLostFavorites(EngineSnapshot previous, EngineSnapshot next) {
+    if (!(Platform.isWindows || Platform.isLinux) ||
+        !next.running ||
+        _sending != null ||
+        savedDevices.isEmpty ||
+        (_rediscoveryCooldown.isRunning &&
+            _rediscoveryCooldown.elapsed < const Duration(seconds: 30))) {
+      return;
+    }
+    if (savedDevices.any(
+      (d) =>
+          d.id.isNotEmpty &&
+          onlineRecipient(previous.peers, d.host, d.id) != null &&
+          onlineRecipient(next.peers, d.host, d.id) == null,
+    )) {
+      _rediscoveryCooldown
+        ..reset()
+        ..start();
+      _ffi.triggerScan();
+    }
+  }
+
   void _poll() {
     try {
       final raw = _ffi.pollStateRaw();
@@ -1276,7 +1260,9 @@ class AppController extends ChangeNotifier {
       _lastPolledRaw = raw;
       final map = jsonDecode(raw) as Map<String, dynamic>;
       final next = EngineSnapshot.fromJson(map);
+      final previous = snapshot;
       snapshot = next;
+      _refreshLostFavorites(previous, next);
       final pending = next.pendingConfirm;
       if (Platform.isAndroid && pending?.id != _notifiedConfirmId) {
         _notifiedConfirmId = pending?.id;

@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rand::RngCore;
@@ -13,6 +14,55 @@ use super::*;
 use super::dfile::ov;
 
 const MAX_FILES_PER_TRANSACTION: usize = 100;
+
+fn cross_real_tlv4_peers() -> &'static Mutex<HashSet<String>> {
+    static PEERS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    PEERS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn prefers_real_tlv4(peer_ip: &str) -> bool {
+    if crate::env::present("HISHARE_CROSS_REAL_TLV4") {
+        return true;
+    }
+    cross_real_tlv4_peers()
+        .lock()
+        .map(|s| s.contains(peer_ip))
+        .unwrap_or(false)
+}
+
+fn set_prefers_real_tlv4(peer_ip: &str, use_real: bool) {
+    if let Ok(mut s) = cross_real_tlv4_peers().lock() {
+        if use_real {
+            if s.len() >= 32 {
+                s.clear();
+            }
+            s.insert(peer_ip.to_string());
+        } else {
+            s.remove(peer_ip);
+        }
+    }
+}
+
+/// Choose the IPv4 addresses advertised in TLV 4/5 (`net_info`) vs TLV 10 (`logical_addr`).
+/// - `TLV 10` (`logical_addr`) MUST always carry the real bound data-channel IP (`data_local`) so
+///   HarmonyOS DSoftBus registers the actual TCP source IP for `CH16` (`TransTdc`) and `CH17`.
+/// - `TLV 4/5` (`net_info`) defaults to `same_subnet_alias` when cross-subnet so HarmonyOS `IShare`
+///   stays in WLAN mode instead of falling back to Wi-Fi Direct, and can switch to `data_local`
+///   if a peer still rejects `CH16` under the alias.
+pub(super) fn cross_subnet_wire_ips(
+    data_local: &str,
+    peer_ip: &str,
+    cross_campus: bool,
+    use_real_tlv4: bool,
+) -> (String, String) {
+    let logical_ip = data_local.to_string();
+    let net_info_ip = if cross_campus && !use_real_tlv4 {
+        crate::net::same_subnet_alias(data_local, peer_ip)
+    } else {
+        data_local.to_string()
+    };
+    (net_info_ip, logical_ip)
+}
 
 pub(super) struct Handshake {
     pub channel: Channel,
@@ -222,6 +272,104 @@ fn connect_data_channel(
     Channel::connect_via(peer_ip, port, Duration::from_secs(8), Some(local))
 }
 
+// The outer session still has a hard deadline. Only advance the inactivity
+// timer on the first request of a new stage, never on repeated peer traffic.
+fn advance_stage(timer: &mut Option<Instant>, now: Instant) {
+    if timer.is_some() {
+        *timer = Some(now);
+    }
+}
+
+// CH16 has already been opened by the phone. Never replay the offer or
+// byte handshake on a slow link. Keep partial headers across polls.
+fn read_preview_ack(
+    chan: &mut Channel,
+    cancel: &AtomicBool,
+    budget: Duration,
+) -> Result<Vec<u8>> {
+    let deadline = Instant::now() + budget;
+    loop {
+        if cancelled(cancel) {
+            return Err(cancel_error(cancel));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::Network(format!(
+                "等待手机预览握手超时（{} 秒，已收 {} 字节）",
+                budget.as_secs(), chan.buffered_len()
+            )));
+        }
+        if let Some(frame) = chan.try_read_frame(left.min(Duration::from_millis(200)))? {
+            return Ok(frame);
+        }
+        if chan.close_reason() == "eof" {
+            return Err(Error::Network("手机在预览握手完成前关闭了连接".into()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod preview_link_tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+    use std::io::Write;
+
+    #[test]
+    fn file_channel_has_its_own_deadline_after_slow_preview() {
+        let accepted = Instant::now();
+        let mut timer = None;
+        advance_stage(&mut timer, accepted);
+        assert!(timer.is_none());
+        timer = Some(accepted);
+        let preview = accepted + Duration::from_secs(9);
+        advance_stage(&mut timer, preview);
+        let file = preview + Duration::from_secs(17);
+        advance_stage(&mut timer, file);
+        let reply = file + Duration::from_secs(3);
+        assert!(reply.duration_since(accepted) > Duration::from_secs(15));
+        assert_eq!(reply.duration_since(timer.unwrap()), Duration::from_secs(3));
+    }
+
+    fn pair() -> (Channel, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let receiver = listener.accept().unwrap().0;
+        (Channel::from_stream(sender, "phone").unwrap(), receiver)
+    }
+
+    #[test]
+    fn delayed_preview_keeps_partial_header_and_next_frame() {
+        let (mut chan, mut phone) = pair();
+        let ack = crate::frame_encode(6, 2, 0x95, b"reply").unwrap();
+        let expected = ack.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(8200));
+            phone.write_all(&ack[..7]).unwrap();
+            std::thread::sleep(Duration::from_millis(370));
+            phone.write_all(&ack[7..]).unwrap();
+            phone.write_all(&ack).unwrap();
+        });
+        let cancel = AtomicBool::new(false);
+        assert_eq!(read_preview_ack(&mut chan, &cancel, Duration::from_secs(20)).unwrap(), expected);
+        assert_eq!(chan.read_channel_frame(Duration::from_secs(3)).unwrap(), expected);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn preview_wait_distinguishes_cancel_timeout_and_eof() {
+        let (mut chan, phone) = pair();
+        let cancel = AtomicBool::new(true);
+        let wait = Duration::from_secs(2);
+        assert!(matches!(read_preview_ack(&mut chan, &cancel, wait), Err(Error::Cancelled(_))));
+        cancel.store(false, Ordering::Relaxed);
+        assert!(matches!(read_preview_ack(&mut chan, &cancel, Duration::from_millis(50)),
+            Err(Error::Network(msg)) if msg.contains("超时")));
+        drop(phone);
+        assert!(matches!(read_preview_ack(&mut chan, &cancel, wait),
+            Err(Error::Network(msg)) if msg.contains("关闭")));
+    }
+}
+
 fn send_encrypted(
     ch: &mut Channel,
     dh: &[u8],
@@ -260,6 +408,8 @@ pub(super) fn send_once(
     let total: u64 = files.iter().map(|f| f.size).sum();
     let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
 
+    #[cfg(windows)]
+    let _priority = crate::ffi::prioritize_outbound();
     let Handshake {
         mut channel,
         key,
@@ -280,16 +430,23 @@ pub(super) fn send_once(
     };
     let socket_local = channel.local_ip();
     let data_local = socket_local.as_deref().unwrap_or(&local);
-    let cross_campus = crate::net::is_cross_subnet(&local, peer_ip);
-    let net_local = if cross_campus {
-        crate::net::same_subnet_alias(&local, peer_ip)
-    } else {
-        local.clone()
-    };
+    let cross_campus = crate::net::is_cross_subnet(data_local, peer_ip);
+    let use_real_tlv4 = cross_campus && prefers_real_tlv4(peer_ip);
+    let (net_local, logical_local) =
+        cross_subnet_wire_ips(data_local, peer_ip, cross_campus, use_real_tlv4);
     let known_ssid = if cross_campus {
         crate::net::wifi_ssid()
     } else {
         String::new()
+    };
+    let wire_mode_tag = if cross_campus {
+        if use_real_tlv4 {
+            "t4:real,t10:real"
+        } else {
+            "t4:alias,t10:real"
+        }
+    } else {
+        "same-subnet"
     };
 
     if cancel.load(Ordering::Relaxed) {
@@ -339,25 +496,25 @@ pub(super) fn send_once(
     let mut byte_channel: Option<Channel> = None;
     let mut byte_key: Option<[u8; 32]> = None;
     let mut file_key: Option<[u8; 32]> = None;
-    let mut confirm_at: Option<Instant> = None;
+    let mut stage_started: Option<Instant> = None;
     let mut rx_diag: Vec<String> = Vec::new();
 
     let deadline = Instant::now() + Duration::from_secs(120);
 
     while Instant::now() < deadline {
-        if let Some(t_confirm) = confirm_at {
-            if t_confirm.elapsed() >= Duration::from_secs(15) {
+        if let Some(start) = stage_started {
+            if start.elapsed() >= Duration::from_secs(15) {
                 let diag = if rx_diag.is_empty() {
                     "无后续包".to_string()
                 } else {
                     rx_diag.join(" → ")
                 };
                 return Err(Error::Protocol(if !code3_sent {
-                    format!("对方已接受，但跨网段元数据协商超时（对端回包: {diag}）")
+                    format!("对方已接受，但元数据协商超时（{wire_mode_tag}，对端回包: {diag}）")
                 } else if !file_request_sent {
-                    format!("跨网段预览通道协商超时（对端回包: {diag}）")
+                    format!("预览通道协商超时（{wire_mode_tag}，对端回包: {diag}）")
                 } else {
-                    format!("跨网段文件通道协商超时（对端回包: {diag}）")
+                    format!("文件通道协商超时（{wire_mode_tag}，对端回包: {diag}）")
                 }));
             }
         }
@@ -407,8 +564,8 @@ pub(super) fn send_once(
                                     if rx_diag.len() < 12 {
                                         rx_diag.push("confirm".into());
                                     }
-                                    if confirm_at.is_none() {
-                                        confirm_at = Some(Instant::now());
+                                    if stage_started.is_none() {
+                                        stage_started = Some(Instant::now());
                                     }
 
                                     if !exchange_sent {
@@ -423,7 +580,7 @@ pub(super) fn send_once(
                                             &mut channel,
                                             &device_hash,
                                             &key,
-                                            logical_addr(&net_local)?,
+                                            logical_addr(&logical_local)?,
                                             &mut sequence,
                                         )?;
                                         exchange_sent = true;
@@ -484,12 +641,16 @@ pub(super) fn send_once(
                         if rx_diag.len() < 12 {
                             rx_diag.push(format!("tag4({sub_info})"));
                         }
-                        let _ = &peer_ssid;
+                        let reply_ssid = if cross_campus && !peer_ssid.is_empty() {
+                            Some(peer_ssid.as_str())
+                        } else {
+                            None
+                        };
                         send_encrypted(
                             &mut channel,
                             &device_hash,
                             &key,
-                            net_info_reply(&net_local, None)?,
+                            net_info_reply(&net_local, reply_ssid)?,
                             &mut sequence,
                         )?;
                     }
@@ -540,6 +701,11 @@ pub(super) fn send_once(
                         if rx_diag.len() < 12 {
                             rx_diag.push(format!("tag9({sub_info})"));
                         }
+                        if cross_campus && use_real_tlv4 {
+                            // Peer fell back to Wi-Fi Direct when TLV 4 carried the real IP;
+                            // switch back to the same-subnet alias for TLV 4 on future attempts.
+                            set_prefers_real_tlv4(peer_ip, false);
+                        }
                     }
 
                     10 => {
@@ -555,7 +721,7 @@ pub(super) fn send_once(
                             &mut channel,
                             &device_hash,
                             &key,
-                            logical_addr(&net_local)?,
+                            logical_addr(&logical_local)?,
                             &mut sequence,
                         )?;
                     }
@@ -630,7 +796,7 @@ pub(super) fn send_once(
             if rx_diag.len() < 12 {
                 rx_diag.push("META_ACK".into());
             }
-            let (local_port, p2p_listener) = reserve_port(&local)?;
+            let (local_port, p2p_listener) = reserve_port(data_local)?;
             code3_port = local_port;
 
             std::thread::spawn(move || {
@@ -648,7 +814,7 @@ pub(super) fn send_once(
                 }
             });
             let payload = format!(
-                r#"{{"CODE":3,"P2P_IP":"{local}","P2P_PORT":{local_port},"PROTOCOL_TYPE":4}}"#
+                r#"{{"CODE":3,"P2P_IP":"{data_local}","P2P_PORT":{local_port},"PROTOCOL_TYPE":4}}"#
             );
             let mut body = payload.into_bytes();
             body.push(0);
@@ -659,6 +825,7 @@ pub(super) fn send_once(
                 sequence,
             )?)?;
             sequence += 1;
+            advance_stage(&mut stage_started, Instant::now());
             code3_sent = true;
             continue;
         }
@@ -676,6 +843,9 @@ pub(super) fn send_once(
         };
 
         if header.0 == CHANNEL_BYTES && header.1 == 16 && header.3 == 1 {
+            if file_request_sent {
+                continue;
+            }
             let ip = value["P2P_IP"].as_str().unwrap_or("").to_string();
             let port = value["P2P_PORT"].as_u64().unwrap_or(0) as u16;
             if rx_diag.len() < 12 {
@@ -711,15 +881,21 @@ pub(super) fn send_once(
                 rand::rngs::OsRng.fill_bytes(&mut bkey);
                 chan.transmit(&byte_handshake(&key, &identity, &node_id, &bkey, peer)?)?;
 
-                let wait_secs = if cross_campus { 4 } else { 8 };
-                let raw = chan.read_channel_frame(Duration::from_secs(wait_secs)).map_err(|e| {
+                let wait_secs = if cfg!(windows) && !peer.is_apple() {
+                    20
+                } else if cross_campus { 4 } else { 8 };
+                let budget = Duration::from_secs(wait_secs)
+                    .min(deadline.saturating_duration_since(Instant::now()));
+                let raw = read_preview_ack(&mut chan, &cancel, budget).map_err(|e| {
+                    if matches!(e, Error::Cancelled(_)) { return e; }
                     let diag = if rx_diag.is_empty() {
                         "无".to_string()
                     } else {
                         rx_diag.join(" → ")
                     };
                     Error::Protocol(format!(
-                        "预览通道握手失败（{e}，ch16={ip}:{port}，对端回包: {diag}）"
+                        "预览通道握手失败（{e}，{}，{wire_mode_tag}，对端回包: {diag}）",
+                        chan.route_description()
                     ))
                 })?;
                 let wrapped = crate::frame_encode(21, 0, 0, &raw)?;
@@ -755,24 +931,28 @@ pub(super) fn send_once(
                     byte_channel = Some(chan);
                     byte_key = Some(bkey);
                 }
-                Err(_e) if cross_campus => {
-                    // HarmonyOS TransTdc (`AuthGetIdByIp`) rejects cross-subnet `byte` socket when
-                    // `ActiveMetaNode` holds the same-subnet alias, whereas `CH17` (`CODE: 1538`
-                    // NStackX DFile) authenticates over the existing control channel (`authHandle`)!
-                    // Fall forward immediately to CH17 DFile transfer.
-                    if rx_diag.len() < 12 {
-                        rx_diag.push("byte_skip→CH17".into());
-                    }
-                    log("跨网段预览通道受限于对端子网校验，直接发起 DFile 文件通道");
-                    byte_channel = None;
-                    byte_key = None;
+                Err(e @ Error::Cancelled(_)) => {
+                    send_sender_cancel(&mut channel, &device_hash, &key, &mut sequence);
+                    return Err(e);
+                }
+                Err(e) if cross_campus => {
+                    // Toggle TLV 4 strategy for the next manual attempt so we can recover if
+                    // HarmonyOS bound ActiveMetaNode from TLV 4 instead of TLV 10.
+                    set_prefers_real_tlv4(peer_ip, !use_real_tlv4);
+                    // Never skip byte_channel / send_preview and fall through to DFile-only:
+                    // HarmonyOS IShare requires the preview metadata frame on IShareReceiverBytesSession
+                    // to commit received files into Huawei Share; skipping it produces a false
+                    // "transfer complete" while the phone silently discards the staged file.
+                    return Err(Error::Protocol(format!(
+                        "跨子网预览通道握手失败，已中止发送以避免手机端未落盘保存（可重试切换协商策略，或将两端连入同一子网；详情：{e}）"
+                    )));
                 }
                 Err(e) => return Err(e),
             }
 
             let mut fkey = [0u8; 32];
             rand::rngs::OsRng.fill_bytes(&mut fkey);
-            let payload = file_channel_request(&local, &identity, &node_id, &fkey, peer)?;
+            let payload = file_channel_request(data_local, &identity, &node_id, &fkey, peer)?;
             channel.transmit(&transfer::seal_channel_frame(
                 &key,
                 (CHANNEL_BYTES, 17, rand_seq(), 0, 0),
@@ -782,6 +962,7 @@ pub(super) fn send_once(
             sequence += 1;
             file_key = Some(fkey);
             file_request_sent = true;
+            advance_stage(&mut stage_started, Instant::now());
             continue;
         }
 
@@ -879,8 +1060,10 @@ pub(super) fn send_once(
             let dfile_key = fkey;
             let mut pool: Vec<(Channel, [u8; 32])> = vec![(chan, dfile_key)];
 
-            let mut bchan_pair: Option<(Channel, [u8; 32])> = byte_channel.take().zip(byte_key);
-            let had_byte_channel = bchan_pair.is_some();
+            let mut bchan_pair = Some((
+                byte_channel.take().ok_or(Error::Format)?,
+                byte_key.ok_or(Error::Format)?,
+            ));
 
             let stop = Arc::new(AtomicBool::new(false));
             let peer_closed = Arc::new(AtomicBool::new(false));
@@ -891,36 +1074,43 @@ pub(super) fn send_once(
                 key,
                 device_hash.clone(),
                 net_local.clone(),
+                logical_local.clone(),
                 sequence,
                 cancel.clone(),
                 stop.clone(),
                 peer_closed.clone(),
                 fb.clone(),
+                (cfg!(any(windows, target_os = "linux")) && !peer.is_apple())
+                    .then(|| (progress.clone(), super::cancel::CONTROL_INTERVAL)),
             );
+            let mut watchers = super::cancel::Watchers {
+                stop: stop.clone(),
+                control: Some(watcher),
+                bytes: None,
+            };
 
             let result = (|| -> Result<u64> {
-                if let Some((mut bchan, bkey)) = bchan_pair.take() {
-                    let preview_wait = if is_tablet { 800 } else { 15_000 };
-                    send_preview(
-                        &mut bchan,
-                        &bkey,
-                        &key,
-                        &device_hash,
-                        &files,
-                        log,
-                        &cancel,
-                        &fb,
-                        !preview_sent_early,
-                        preview_wait,
-                        !is_tablet,
-                    )?;
-                    if cancelled(&cancel) {
-                        crate::trace::note("control", "预览阶段收到取消，停止发送");
-                        return Err(cancel_error(&cancel));
-                    }
-
-                    spawn_byte_watch(bchan, bkey, key, stop.clone(), fb.clone());
+                let (mut bchan, bkey) = bchan_pair.take().ok_or(Error::Format)?;
+                let preview_wait = if is_tablet { 800 } else { 15_000 };
+                send_preview(
+                    &mut bchan,
+                    &bkey,
+                    &key,
+                    &device_hash,
+                    &files,
+                    log,
+                    &cancel,
+                    &fb,
+                    !preview_sent_early,
+                    preview_wait,
+                    !is_tablet,
+                )?;
+                if cancelled(&cancel) {
+                    crate::trace::note("control", "预览阶段收到取消，停止发送");
+                    return Err(cancel_error(&cancel));
                 }
+
+                watchers.bytes = Some(spawn_byte_watch(bchan, bkey, key, stop.clone(), fb.clone()));
 
                 let (mut first, first_key) = pool.remove(0);
 
@@ -969,7 +1159,7 @@ pub(super) fn send_once(
             let mut peer_at_100 = bits != u64::MAX && f64::from_bits(bits) >= 100.0;
             let wait_ms: u64 = if peer_at_100 {
                 0
-            } else if is_tablet || !had_byte_channel {
+            } else if is_tablet {
                 1500
             } else {
                 15_000
@@ -996,8 +1186,7 @@ pub(super) fn send_once(
                     "主动关闭连接（对端等我们关）"
                 },
             );
-            stop.store(true, Ordering::SeqCst);
-            let _ = watcher.join();
+            drop(watchers);
             return Ok(Report {
                 files: files.iter().map(|f| f.name.clone()).collect(),
                 bytes: written,

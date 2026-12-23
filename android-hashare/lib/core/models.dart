@@ -21,6 +21,28 @@ enum LiquidGlassMode {
   }
 }
 
+// Hexadecimal discovery identifiers can be advertised in either case. Other
+// vendors' opaque identifiers must not be folded or matched by short prefix.
+bool sameDeviceId(String a, String b) =>
+    a.isNotEmpty &&
+    (a == b ||
+        (a.length == b.length &&
+            (a.length == 12 || a.length == 64) &&
+            RegExp(r'^[a-fA-F0-9]+$').hasMatch(a) &&
+            a.toUpperCase() == b.toUpperCase()));
+
+PeerDevice? onlineRecipient(List<PeerDevice> peers, String host, String? id) {
+  PeerDevice? match;
+  for (final p in peers) {
+    if (!p.online || p.host.isEmpty) continue;
+    if (id == null || id.isEmpty ? p.host != host : !sameDeviceId(id, p.id)) {
+      continue;
+    }
+    if (match == null || p.seenSecsAgo < match.seenSecsAgo) match = p;
+  }
+  return match;
+}
+
 class SavedDevice {
   final String id;
   final String name;
@@ -92,22 +114,7 @@ class SavedDevice {
   }
 
   bool matchesExactId(PeerDevice peer) {
-    return id.isNotEmpty && peer.id.isNotEmpty && id == peer.id;
-  }
-
-  bool matchesName(PeerDevice peer) {
-    final peerName = peer.name.trim().toLowerCase();
-    if (peerName.isEmpty) return false;
-    final kindCompatible =
-        kind == 'unknown' || peer.kind == 'unknown' || kind == peer.kind;
-    if (!kindCompatible) return false;
-    final orig = originalName.trim().toLowerCase();
-    if (orig.isNotEmpty && orig == peerName) return true;
-    if (!customName) {
-      final n = name.trim().toLowerCase();
-      if (n.isNotEmpty && n == peerName) return true;
-    }
-    return false;
+    return sameDeviceId(id, peer.id);
   }
 
   bool matchesHost(PeerDevice peer) {
@@ -115,7 +122,7 @@ class SavedDevice {
   }
 
   bool matchesPeer(PeerDevice peer) {
-    return matchesExactId(peer) || matchesName(peer) || matchesHost(peer);
+    return id.isEmpty ? matchesHost(peer) : matchesExactId(peer);
   }
 
   String get displayName => name.isNotEmpty ? name : host;

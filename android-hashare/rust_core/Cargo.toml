@@ -1,6 +1,6 @@
 [package]
 name = "hashare_core"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "hAshare Android core — Huawei Share / HarmonyOS Share protocol implementation (ported from HiShare)"
 license = "LicenseRef-PolyForm-Noncommercial-1.0.0"

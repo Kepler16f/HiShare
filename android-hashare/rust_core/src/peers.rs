@@ -34,9 +34,14 @@ fn targets_path() -> std::path::PathBuf {
     crate::store::path("targets.json")
 }
 
+pub(crate) fn same_id(a: &str, b: &str) -> bool {
+    !a.is_empty() && (a == b || (matches!(a.len(), 12 | 64)
+        && a.bytes().all(|c| c.is_ascii_hexdigit()) && a.eq_ignore_ascii_case(b)))
+}
+
 fn same_device(a: &PeerInfo, b: &PeerInfo) -> bool {
     if !a.id.is_empty() && !b.id.is_empty() {
-        a.id == b.id
+        same_id(&a.id, &b.id)
     } else {
         a.host == b.host
     }
@@ -268,11 +273,18 @@ pub fn upsert(id: &str, name: &str, host: &str, port: u16, kind: &str, accepts: 
     }
     let Ok(mut list) = PEERS.lock() else { return };
 
-    let mut index = if id.is_empty() {
-        None
-    } else {
-        list.iter().position(|p| p.id == id)
-    };
+    // A delayed, non-sharing beacon on a retired address is not a move.
+    // Conversely a valid move can land on another cached peer's old IP.
+    if !id.is_empty() && !accepts && list.iter().any(|p| {
+        (same_id(&p.id, id) && p.host != host)
+            || (p.host == host && !p.id.is_empty() && !same_id(&p.id, id))
+    }) {
+        return;
+    }
+    if accepts && !id.is_empty() && list.iter().any(|p| same_id(&p.id, id)) {
+        list.retain(|p| p.host != host || same_id(&p.id, id));
+    }
+    let mut index = list.iter().position(|p| same_id(&p.id, id));
     let mut replaced: Option<String> = None;
     if index.is_none() {
         if let Some(position) = list.iter().position(|p| p.host == host) {
@@ -293,7 +305,7 @@ pub fn upsert(id: &str, name: &str, host: &str, port: u16, kind: &str, accepts: 
         let now = Instant::now();
         let mut changed = false;
 
-        if !id.is_empty() && slot.id != id {
+        if !id.is_empty() && !same_id(&slot.id, id) {
             slot.id.clear();
             slot.id.push_str(id);
             changed = true;
@@ -436,7 +448,9 @@ pub fn mark_explicit_offline(id: &str, host: &str) {
     let Ok(mut list) = PEERS.lock() else { return };
     let mut changed = false;
     for slot in list.iter_mut() {
-        let matches = (!id.is_empty() && slot.id == id) || (!host.is_empty() && slot.host == host);
+        // A goodbye may arrive after the device moved or its lease was reused.
+        let matches = !host.is_empty() && slot.host == host
+            && (id.is_empty() || slot.id.is_empty() || same_id(&slot.id, id));
         if matches {
             if slot.accepts {
                 slot.accepts = false;
@@ -1302,6 +1316,39 @@ mod tests {
         );
         assert!(snapshot().iter().any(|p| p.id == "id-b"), "新设备进列表");
         reset();
+    }
+
+    #[test]
+    fn late_goodbye_and_non_share_do_not_undo_move() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        upsert("id-a", "A", "10.2.0.8", 5801, "phone", true);
+        upsert("id-a", "A", "10.2.0.9", 5802, "phone", true);
+        mark_explicit_offline("id-a", "10.2.0.8");
+        for _ in 0..5 {
+            upsert("id-a", "A", "10.2.0.8", 5801, "phone", false);
+        }
+        let peers = snapshot();
+        reset();
+        assert_eq!(peers.len(), 1);
+        assert!(online(&peers[0]));
+        assert_eq!((&*peers[0].host, peers[0].port), ("10.2.0.9", 5802));
+    }
+
+    #[test]
+    fn new_address_has_one_owner_even_if_both_ids_were_cached() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        upsert("a", "A", "10.2.0.8", 5801, "phone", true);
+        upsert("b", "B", "10.2.0.9", 5802, "phone", true);
+        upsert("a", "A", "10.2.0.9", 5803, "phone", true);
+        mark_explicit_offline("b", "10.2.0.9");
+        upsert("b", "B", "10.2.0.9", 5802, "phone", false);
+        let peers = snapshot();
+        reset();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].id, "a");
+        assert!(online(&peers[0]));
     }
 
     #[test]

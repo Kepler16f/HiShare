@@ -18,10 +18,12 @@ void main() {
       'paths': ['/cache/send_staging/report.pdf', null, ''],
       'failedCount': 1,
       'importing': true,
+      'errorDetail': '设备缓存空间不足',
     });
     expect(mobile.paths, ['/cache/send_staging/report.pdf']);
     expect(mobile.failedCount, 1);
     expect(mobile.importing, isTrue);
+    expect(mobile.errorDetail, '设备缓存空间不足');
   });
 
   test('received file action uses the exported folder URI', () {
@@ -114,7 +116,7 @@ void main() {
     expect(phone.kindLabel, '鸿蒙手机');
   });
 
-  test('SavedDevice matches by exact ID, originalName/name, and host', () {
+  test('Only an address-only favorite falls back to matching by host', () {
     final saved = SavedDevice(
       id: 'OLD_ID',
       name: '我的笔记本',
@@ -138,9 +140,10 @@ void main() {
       'seen_secs_ago': 1,
     });
     expect(saved.matchesHost(sameIpNewId), isTrue);
-    expect(saved.matchesPeer(sameIpNewId), isTrue);
+    expect(saved.matchesPeer(sameIpNewId), isFalse);
+    expect(saved.copyWith(id: '').matchesPeer(sameIpNewId), isTrue);
 
-    // 2. Changed BOTH IP and ID, matched via remembered originalName
+    // A remembered name is display metadata, not a stable identity.
     final movedIpNewIdSameName = PeerDevice.fromJson({
       'id': 'NEW_ID_2',
       'name': 'DESKTOP-WIN',
@@ -151,7 +154,11 @@ void main() {
       'accepts': true,
       'seen_secs_ago': 1,
     });
-    expect(saved.matchesName(movedIpNewIdSameName), isTrue);
-    expect(saved.matchesPeer(movedIpNewIdSameName), isTrue);
+    expect(saved.matchesPeer(movedIpNewIdSameName), isFalse);
+    expect(saved.copyWith(id: '').matchesPeer(movedIpNewIdSameName), isFalse);
+    expect(
+      saved.copyWith(id: 'NEW_ID_2').matchesPeer(movedIpNewIdSameName),
+      isTrue,
+    );
   });
 }
